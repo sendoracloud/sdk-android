@@ -37,14 +37,29 @@ internal object AuthKeys {
     /** K = 5 FIXED held-guest slots (`auth_held_0` … `auth_held_4`). */
     val HELD_SLOT_KEYS: List<String> = List(5) { "auth_held_$it" }
 
+    /**
+     * ADR-033 rev 3 §3.8 (s58.415) — Q = 3 FIXED quarantine slots (`auth_quarantine_0` … `_2`): the CURRENT guest
+     * whose refresh came back `reuse` is moved here instead of being cleared (operator decision D). Not counted in
+     * T, never auto-restored, never refreshed in the background. Fixed names for the same reason as the held slots.
+     */
+    val QUARANTINE_SLOT_KEYS: List<String> = List(3) { "auth_quarantine_$it" }
+
     /** The five keys that make up the current-session slot; a ClearTx removes exactly these. */
     val SLOT_KEYS: List<String> = listOf(ACCESS, REFRESH, EXPIRES, USER, SESSION)
 
-    /** Everything routed to EncryptedSharedPreferences — the INV-10 `SECURE_KEYS` list. */
-    val SECURE_KEYS: List<String> = SLOT_KEYS + HELD_SLOT_KEYS
+    /** Everything routed to EncryptedSharedPreferences — the INV-10 `SECURE_KEYS` list (+ the rev-3 quarantine slots). */
+    val SECURE_KEYS: List<String> = SLOT_KEYS + HELD_SLOT_KEYS + QUARANTINE_SLOT_KEYS
 
-    /** The hydrate read list (`AUTH_HYDRATE_KEYS`): the slot + every held slot. */
-    val HYDRATE_KEYS: List<String> = SLOT_KEYS + HELD_SLOT_KEYS
+    /**
+     * INV-16 (rev 3) — the PLAIN-tier marker `{v:1, sid, startedAt}` written AND CONFIRMED (`commit()`) before
+     * every `/token/refresh` of the current session, removed only after the rotated pair's write confirmed. No
+     * token in it (not a secret). A hydrate that finds it refreshes at once (inside the 60 s grace the server
+     * replays the pair whose answer was lost).
+     */
+    const val REFRESH_INFLIGHT = "auth_refresh_inflight"
+
+    /** The hydrate read list (`AUTH_HYDRATE_KEYS`): the slot + every held slot + the marker + every quarantine slot. */
+    val HYDRATE_KEYS: List<String> = SLOT_KEYS + HELD_SLOT_KEYS + REFRESH_INFLIGHT + QUARANTINE_SLOT_KEYS
 
     // ── plain (non-secret) tier ─────────────────────────────────────────────
     /** ADR-023 §5 marker in the plain `sendora_sdk` prefs. "1" until wave 1; "2" once `auth_session` exists. */
@@ -78,6 +93,18 @@ internal object AuthKeys {
 
     /** Secure-tier keys that are NOT session state (survive sign-out and reset; deleteAccount prunes its own entry). */
     val DEVICE_SECRET_KEYS: List<String> = listOf(KNOWN_DEVICE_TOKENS)
+
+    // ── s58.415 (zero guest-loss, D3) — Google Block Store ──────────────────
+    /**
+     * PLAIN-tier flag (no token): an explicit sign-out / discard / account deletion asked for the Block Store copy of
+     * the current guest to be removed, and that removal has not been confirmed yet. While it is set, a fresh install
+     * never restores the CURRENT entry from Block Store (it would resurrect a session the user left).
+     */
+    const val BACKUP_CLEAR_PENDING = "auth_backup_clear_pending"
+
+    /** The Block Store entry keys (Block Store's own namespace, per app; at most 16 entries per app, 4 KB each). */
+    const val BACKUP_CURRENT_KEY = "com.sendoracloud.sdk.guest.current"
+    const val BACKUP_SLOTS_KEY = "com.sendoracloud.sdk.guest.slots"
 }
 
 /**
@@ -91,6 +118,22 @@ internal object AuthKeys {
 internal object AuthMachineSets {
     /** ONLY the per-user verdict ends a session (INV-6) — never a generic 401 / 429 / 5xx. */
     val DEAD_CODES: Set<String> = setOf("INVALID_REFRESH_TOKEN")
-    /** A held slot is released ONLY on these `endReason`s — never `reuse`, never absent. */
-    val RELEASE_HELD_ON_END_REASONS: Set<String> = setOf("deleted", "revoked", "expired")
+    /**
+     * ⚠⚠ (s58.415, zero guest-loss G1) A guest's token is thrown away ONLY on a server-CONFIRMED `deleted` (every refresh
+     * sends `accessTokenHint`). Every other dead verdict (`revoked` / `expired` / `reuse` / `unknown` / absent) moves the
+     * token to QUARANTINE. Was `deleted|revoked|expired` (B11) — and `deleted` was also the answer for a token sent to
+     * ANOTHER backend. Mirrors the shared `RELEASE_HELD_ON_END_REASONS`.
+     */
+    val RELEASE_HELD_ON_END_REASONS: Set<String> = setOf("deleted")
+
+    /** (s58.415, G2) The longest `accessTokenHint` the route accepts (`routes.ts`: ≤ 8192); a longer token is not sent. */
+    const val ACCESS_TOKEN_HINT_MAX: Int = 8192
+
+    // ── ADR-033 rev 3 §3.8 — asserted EQUAL to the fixture's durability vocabularies ──
+    /** INV-16 (C): grace retries of a current-session refresh, measured from the start of each attempt (step-2 T1), same token. */
+    val REFRESH_RETRY_OFFSETS_MS: List<Long> = listOf(2_000L, 5_000L, 15_000L, 35_000L)
+    /** …inside this end-to-end deadline; past it the cron takes over. */
+    const val REFRESH_RETRY_DEADLINE_MS: Long = 50_000L
+    /** INV-17: how long a session-installing verb waits on an unreadable store before it rejects `STORAGE_UNAVAILABLE`. */
+    const val STORAGE_UNAVAILABLE_QUEUE_MS: Long = 10_000L
 }

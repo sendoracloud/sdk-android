@@ -87,6 +87,14 @@ data class SendoraCloudConfig(
      * either way (explicit `restoreHeldGuest(id)` only).
      */
     val autoRestoreHeldGuest: Boolean = true,
+    /**
+     * (s58.415, zero guest-loss — additive) Back a GUEST's session up to Google Block Store so the guest survives an
+     * uninstall / reinstall and moves to a new phone (Block Store data rides the device's Google backup). Only guests
+     * (anonymous sessions) are backed up — never an identified account — and the copy is removed on an explicit
+     * `signOut()` / guest discard / `deleteAccount()`. Best effort: a device without Google Play services has no backup.
+     * `false` = nothing is ever written to Block Store (and none is read). Disclose it in your privacy policy.
+     */
+    val guestCloudBackup: Boolean = true,
 )
 
 /** HMAC identity-token options for `identify()`. */

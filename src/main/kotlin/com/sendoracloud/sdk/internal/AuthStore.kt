@@ -29,7 +29,55 @@ internal interface AuthStore : PlainStore {
     /** `<= 0` removes the key. */
     fun securePutLong(key: String, value: Long)
 
+    // ── ADR-033 rev 3 §3.8 (s58.415) — the durability seam ──────────────────
+
+    /**
+     * INV-17 — the CHECKED read the auth machine hydrates with. Returns the value or `null` when the key is
+     * ABSENT; throws [StorageReadException] when a value is there but cannot be read right now (a value
+     * EncryptedSharedPreferences cannot decrypt — `SecurityException("Could not decrypt value")` — a busy
+     * Keystore, a wrong type). ⚠ It NEVER deletes the key: a read failure is not absence, and deleting it would
+     * turn a transient error into the loss of a guest's only credential (the audit's MED-9 sketch). Distinct from
+     * the 4.29.0 whole-file recovery, which only runs when the store cannot be OPENED.
+     */
+    fun secureRead(key: String): String?
+
+    /** [secureRead] for the `Long` key (`auth_access_expires`); 0 = absent. */
+    fun secureReadLong(key: String): Long
+
+    /**
+     * INV-16 — write ONE record in ONE editor and `commit()` it: synchronous, and `true` only when the write
+     * reached the disk. A value is a `String`, a `Long` (`<= 0` removes) or `null` (removes). `false` = the write
+     * is NOT known to have landed (disk full, I/O error, secure tier unavailable) — the caller keeps what it
+     * needs in memory and retries; it never assumes the bytes are there.
+     */
+    fun secureCommit(entries: List<Pair<String, Any?>>): Boolean
+
+    /** [secureCommit] for one plain-tier key (the INV-16 refresh marker). */
+    fun plainCommit(key: String, value: String?): Boolean
+
+    // ── s58.415 (zero guest-loss, Android H9 / L1) ──────────────────────────
+
+    /**
+     * (H9) The secure tier could not be OPENED at launch (a Keystore error that is not unreadable content): try to open
+     * it again now. `true` when it is open. A store that never failed answers [isSecureAvailable].
+     */
+    fun reopenSecure(): Boolean = isSecureAvailable
+
+    /**
+     * (L1) Encrypted stores that were set ASIDE (never deleted) because they could not be opened, and that open NOW —
+     * their entries, for the auth machine to import the guests they hold. Empty when there are none.
+     */
+    fun recoveredStores(): List<RecoveredSecureStore> = emptyList()
+
+    /** (L1) The guests of [name] are all on this store now: never offer it again (its file is still kept). */
+    fun markRecoveredImported(name: String) {}
 }
+
+/** (s58.415, L1) An aside encrypted store that opened on a later launch: its decrypted entries, by key. */
+internal class RecoveredSecureStore(val name: String, val entries: Map<String, Any?>)
+
+/** INV-17: a stored value that exists but cannot be read right now. Never means "absent". */
+internal class StorageReadException(val key: String, cause: Throwable) : Exception("could not read $key", cause)
 
 /**
  * The plain (non-secret) `sendora_sdk` SharedPreferences tier — the part of

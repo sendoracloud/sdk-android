@@ -59,16 +59,24 @@ class AuthMachineConformanceTest {
         assertEquals(fixture.getInt("heldGuestSlots"), AuthKeys.HELD_SLOT_KEYS.size)
         assertEquals("the K slot names are the fixture's LITERAL names", fixture.getJSONArray("heldSlotKeys").strings(), AuthKeys.HELD_SLOT_KEYS)
         assertEquals(
-            "the secure key set is EXACTLY the four frozen keys + auth_session + the fixture slots",
-            (listOf("auth_access_token", "auth_refresh_token", "auth_access_expires", "auth_user", "auth_session") + fixture.getJSONArray("heldSlotKeys").strings()).toSet(),
+            "the secure key set is EXACTLY the four frozen keys + auth_session + the fixture slots (+ the rev-3 quarantine slots)",
+            (listOf("auth_access_token", "auth_refresh_token", "auth_access_expires", "auth_user", "auth_session") +
+                fixture.getJSONArray("heldSlotKeys").strings() + fixture.getJSONArray("quarantineSlotKeys").strings()).toSet(),
             AuthKeys.SECURE_KEYS.toSet(),
         )
+        // ADR-033 rev 3 §3.8 — the durability vocabularies.
+        assertEquals("the Q quarantine slot names are the fixture's LITERAL names", fixture.getJSONArray("quarantineSlotKeys").strings(), AuthKeys.QUARANTINE_SLOT_KEYS)
+        assertEquals("the INV-16 marker key", fixture.getString("refreshInflightKey"), AuthKeys.REFRESH_INFLIGHT)
+        assertTrue("the marker is hydrated and PLAIN-tier (it carries no token)", AuthKeys.REFRESH_INFLIGHT in AuthKeys.HYDRATE_KEYS && AuthKeys.REFRESH_INFLIGHT !in AuthKeys.SECURE_KEYS)
+        assertEquals("the grace-retry offsets", (0 until fixture.getJSONArray("refreshRetryOffsetsMs").length()).map { fixture.getJSONArray("refreshRetryOffsetsMs").getLong(it) }, AuthMachineSets.REFRESH_RETRY_OFFSETS_MS)
+        assertEquals("the grace-retry deadline", fixture.getLong("refreshRetryDeadlineMs"), AuthMachineSets.REFRESH_RETRY_DEADLINE_MS)
+        assertEquals("the STORAGE_UNAVAILABLE queue window", fixture.getLong("storageUnavailableQueueMs"), AuthMachineSets.STORAGE_UNAVAILABLE_QUEUE_MS)
         assertEquals("the SDK's DEAD_CODES equal the fixture's", fixture.getJSONArray("deadCodes").strings().toSet(), AuthMachineSets.DEAD_CODES)
         assertEquals("the SDK's release set equals the fixture's", fixture.getJSONArray("releaseHeldOnEndReasons").strings().toSet(), AuthMachineSets.RELEASE_HELD_ON_END_REASONS)
         assertEquals(fixture.getJSONArray("rejectedInWithheld").strings().toSet(), REJECTED_IN_WITHHELD_DRIVERS.keys)
         assertEquals(fixture.getJSONArray("acceptedInWithheld").strings().toSet(), setOf("HYDRATE", "DISCARD_WITHHELD", "SIGN_OUT"))
         assertEquals("the guard reads the fixture's claim name", fixture.getString("projectClaim"), PROJECT_CLAIM)
-        assertEquals(fixture.getJSONArray("events").strings().size, 15)
+        assertEquals(fixture.getJSONArray("events").strings().size, 18)
     }
 
     @Test
@@ -80,7 +88,9 @@ class AuthMachineConformanceTest {
             rig.auth.getAccessToken(forceRefresh = true)
             assertEquals("$code must not end the session", AuthStatus.ANONYMOUS, rig.auth.status())
         }
-        // …and ONLY deleted|revoked|expired release a held slot.
+        // …and ONLY a server-confirmed `deleted` throws a held guest's token away. ⚠ Converted (s58.415, G1): before,
+        // deleted|revoked|expired released the slot; now every other verdict MOVES the token to quarantine — so the
+        // assertion is on the TOKEN (still on the device or not), not on the held slot alone.
         for (reason in listOf("deleted", "revoked", "expired", "reuse", "unknown", null)) {
             val rig = signedOutRig()
             rig.store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
@@ -88,7 +98,8 @@ class AuthMachineConformanceTest {
             r.transport.enqueue("/auth-service/token/refresh", deadRefresh(reason))
             r.auth.restoreHeldGuest("g1")
             val released = fixture.getJSONArray("releaseHeldOnEndReasons").strings().contains(reason)
-            assertEquals("endReason=$reason releases=$released", released, r.store.secure[AuthKeys.HELD_SLOT_KEYS[0]] == null)
+            val onDevice = (AuthKeys.HELD_SLOT_KEYS + AuthKeys.QUARANTINE_SLOT_KEYS).any { k -> (r.store.secure[k] as? String)?.contains("\"rG1\"") == true }
+            assertEquals("endReason=$reason drops the token=$released", released, !onDevice)
         }
     }
 
@@ -113,13 +124,14 @@ class AuthMachineConformanceTest {
             }
         }
         assertEquals("rows that failed to replay:\n  " + failures.joinToString("\n  "), 0, failures.size)
-        assertEquals(36, rows.size)
+        assertEquals(45, rows.size)
     }
 
     @Test
     fun `unspecified pairs are neither covered nor invented`() {
         val unspecified = fixture.getJSONArray("unspecifiedByAdr").objects().map { it.getString("from") to it.getString("event") }
-        assertEquals(9, unspecified.size)
+        // 8 since step-2 (decision C): `unknown | SIGN_OUT` is a row now (`sign_out.deferred_unreadable`).
+        assertEquals(8, unspecified.size)
         // Each listed pair is a gap in the ADR; the port must not pretend a row exists for it.
         assertTrue(unspecified.none { (from, event) -> SCENARIOS.keys.any { it.startsWith("$from|$event") } })
     }
@@ -248,11 +260,18 @@ class AuthMachineConformanceTest {
         return Rig(store = store)
     }
 
-    private fun withheldRig(): Rig {
+    private fun withheldRig(heldSlots: Int = 1): Rig {
         val store = RecordingStore()
         store.seedLegacySession(uA.copy(project = PROJECT_B), jwt(uA.id, "sid-A", project = PROJECT_B), "rA", expiresAt = 2_000_000_000_000L)
-        store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
+        for (i in 0 until heldSlots) store.seedHeld(i, heldSlotJson("g${i + 1}", "rG${i + 1}", heldAt = 10L + i))
         return Rig(store = store, expectedProjectId = PROJECT_A)
+    }
+
+    /** (s58.415) An IDENTIFIED account's session from another project — withheld; discard still clears + revokes it. */
+    private fun identifiedWithheldRig(): Rig {
+        val store = RecordingStore()
+        store.seedLegacySession(uB.copy(project = PROJECT_B), jwt(uB.id, "sid-B", project = PROJECT_B, anonymous = false), "rB", expiresAt = 2_000_000_000_000L)
+        return Rig(store = store, expectedProjectId = PROJECT_A).also { it.store.writes.clear() }
     }
 
     /** The event wire names a fixture row's `emits` prescribes, in order (`signed_in{cause:…} — note` → `signed_in`). */
@@ -273,6 +292,8 @@ class AuthMachineConformanceTest {
         "DISCARD" to { a -> a.discardHeldGuest("g1") },
         "DELETE" to { a -> a.deleteAccount() },
         "SESSION_VERB" to { a -> a.disableMfa().also { a.revokeSession("x"); a.enrollMfa(); runCatching { a.listMySessions() } } },
+        "RECOVER_QUARANTINED" to { a -> a.recoverQuarantinedGuest("qg") },
+        "DISCARD_QUARANTINED" to { a -> a.discardQuarantinedGuest("qg") },
     )
 
     // ─── one scenario per fixture row ──────────────────────────────────────
@@ -313,6 +334,29 @@ class AuthMachineConformanceTest {
             assertEquals(AuthStatus.WITHHELD, (replay.single() as AuthStateChange.Initial).status)
             assertNotNull((replay.single() as AuthStateChange.Initial).withheld)
             assertTrue("never a replayed session_withheld", rig.events.none { it.event == "session_withheld" })
+            assertEquals("project_mismatch", rig.auth.withheld()!!.reason)
+            // (s58.415, G3) ORIGIN mismatch: a session written for another API origin (a staging build over prod, an env
+            // switch) is WITHHELD with reason origin_mismatch — NO network, NOTHING on disk, no cron.
+            val prodOrigin = "https://api.sendoracloud.com"
+            val written = Rig(origin = prodOrigin)
+            written.transport.enqueue("/auth-service/anonymous", sessionEnvelope(uA, tokA(), "rA"))
+            runBlocking { written.auth.ensureSession().getOrThrow() }
+            assertEquals(prodOrigin, JSONObject(written.store.secure[AuthKeys.SESSION] as String).getString("origin"))
+            written.store.writes.clear()
+            val before = written.store.snapshot()
+            val other = Rig(store = written.store, origin = "https://api-dev.sendoracloud.com")
+            assertEquals(AuthStatus.WITHHELD, other.auth.status())
+            val info = other.auth.withheld()!!
+            assertEquals("origin_mismatch", info.reason); assertEquals(uA.id, info.userId); assertTrue(info.isAnonymous)
+            assertEquals(prodOrigin, info.actualOrigin); assertEquals("https://api-dev.sendoracloud.com", info.expectedOrigin)
+            assertEquals("NOTHING on disk", before, written.store.snapshot()); assertEquals(emptyList<StoreWrite>(), written.store.writes)
+            assertEquals("no cron", 0, other.cron.arms); assertEquals(1, other.withheldHooks)
+            assertNull("its token is never served", runBlocking { other.auth.getAccessToken(forceRefresh = true) })
+            assertEquals("never sent to the other host", 0, other.transport.requests.size)
+            // The same bytes under the matching origin: the session, untouched.
+            assertEquals(AuthStatus.ANONYMOUS, Rig(store = written.store, origin = prodOrigin).auth.status())
+            // An absent origin (a record written before s58.415) matches.
+            assertEquals(AuthStatus.ANONYMOUS, Rig(store = anonymousRig().store, origin = prodOrigin).auth.status())
         },
         "hydrate.gap_fill" to {
             val rig = limboRig()
@@ -528,20 +572,41 @@ class AuthMachineConformanceTest {
         },
         "withheld.discard" to {
             runBlocking {
+                // ⚠ Converted (s58.415, zero guest-loss G4): the withheld GUEST (another project's) used to be cleared and its
+                // token revoked. It is now MOVED to a held slot {autoRestore:false, project, origin} — confirmed — and never
+                // revoked; an IDENTIFIED withheld session keeps the old row (clear + revoke).
                 for (viaSignOut in listOf(false, true)) {
                     val rig = withheldRig()
                     val before = rig.store.snapshot()
                     if (viaSignOut) rig.auth.signOut() else assertEquals(true, rig.auth.discardWithheld().getOrThrow())
                     assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
-                    assertEquals("clears EXACTLY the slot's keys", AuthKeys.SLOT_KEYS.toSet(), rig.store.writes.map { it.key }.toSet())
-                    assertTrue(rig.store.writes.all { it.value == null || it.value == 0L })
+                    assertEquals("clears EXACTLY the slot's keys (+ the ONE held slot it moved to)", (AuthKeys.SLOT_KEYS + AuthKeys.HELD_SLOT_KEYS[1]).toSet(), rig.store.writes.map { it.key }.toSet())
+                    val held = rig.store.heldJson(1)!!
+                    assertEquals("rA", held.getString("refreshToken")); assertEquals(uA.id, held.getString("userId"))
+                    assertFalse("never auto-restored", held.getBoolean("autoRestore")); assertEquals(PROJECT_B, held.getString("project"))
+                    assertEquals("its access token rides along (accessTokenHint)", jwt(uA.id, "sid-A", project = PROJECT_B), held.getString("accessToken"))
                     assertEquals("held slots KEPT", before["secure:" + AuthKeys.HELD_SLOT_KEYS[0]], rig.store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
-                    assertEquals("fire-and-forget /token/revoke, LOCAL ONLY otherwise", listOf("/auth-service/token/revoke"), rig.transport.requests.map { it.path })
-                    assertEquals("rA", rig.transport.requests.single().body!!["refreshToken"])
-                    assertEquals(listOf("signed_out"), rig.eventNames)
-                    assertEquals(AuthSignedOutReason.USER, (rig.events.single() as AuthStateChange.SignedOut).reason)
+                    assertEquals("NEVER revoked, nothing sent", emptyList<SentRequest>(), rig.transport.requests)
+                    assertEquals("(s58.415, C5) guest_held before signed_out", emitNames(it), rig.eventNames)
+                    assertEquals(uA.id, (rig.events[0] as AuthStateChange.GuestHeld).userId)
+                    assertEquals(AuthSignedOutReason.USER, (rig.events[1] as AuthStateChange.SignedOut).reason)
                     assertEquals("keeps user_id + queue (no parent wipe)", emptyList<AuthWipeEffects>(), rig.wipes)
                 }
+                // No free held slot → stays WITHHELD, HELD_GUEST_LIMIT, nothing written, nothing sent.
+                val full = withheldRig(heldSlots = 5)
+                val before = full.store.snapshot()
+                assertEquals("HELD_GUEST_LIMIT", full.auth.discardWithheld().code())
+                assertEquals(AuthStatus.WITHHELD, full.auth.status()); assertEquals(before, full.store.snapshot()); assertEquals(0, full.transport.requests.size)
+                // A hold that does not reach the disk: STORAGE_UNAVAILABLE, still withheld, the slot rolled back.
+                val torn = withheldRig(); torn.store.durable = { k -> !k.startsWith("auth_held_") }
+                assertEquals("STORAGE_UNAVAILABLE", torn.auth.discardWithheld().code())
+                assertEquals(AuthStatus.WITHHELD, torn.auth.status()); assertNull(torn.store.secure[AuthKeys.HELD_SLOT_KEYS[1]])
+                // An IDENTIFIED withheld session: clear EXACTLY the slot's keys + fire-and-forget revoke (unchanged).
+                val idw = identifiedWithheldRig()
+                assertEquals(true, idw.auth.discardWithheld().getOrThrow())
+                assertEquals(AuthKeys.SLOT_KEYS.toSet(), idw.store.writes.map { w -> w.key }.toSet())
+                assertEquals("rB", idw.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+                assertEquals(listOf("signed_out"), idw.eventNames)
             }
         },
         "link.upgrade_from_anonymous" to {
@@ -659,7 +724,9 @@ class AuthMachineConformanceTest {
                 val rig = anonymousRig()
                 val gate = Gate()
                 rig.transport.on("/auth-service/login") { gate.await(); sessionEnvelope(uB, tokB(), "rB") }
-                rig.transport.enqueue("/auth-service/token/refresh", deadRefresh("revoked"))
+                // ⚠ Converted (s58.415, G1): `deleted` — the one verdict that still clears a GUEST outright (any other is
+                // quarantined first, `refresh_dead.current_guest_quarantine`).
+                rig.transport.enqueue("/auth-service/token/refresh", deadRefresh("deleted"))
                 val signIn = async(Dispatchers.Default) { rig.auth.signIn("b@x.io", "pw") }
                 withTimeout(5_000) { gate.opened.await() }
                 // the guest's refresh dies in the background while /login is in flight
@@ -705,7 +772,9 @@ class AuthMachineConformanceTest {
                 rig.transport.enqueue("/auth-service/token/refresh", refreshEnvelope(uA.copy(project = PROJECT_B), jwt(uA.id, "sid-A", project = PROJECT_B), "rA'"))
                 assertNull(rig.auth.getAccessToken(forceRefresh = true))
                 assertEquals(AuthStatus.WITHHELD, rig.auth.status())
-                assertEquals("persist the rotated pair and NOTHING else", setOf(AuthKeys.ACCESS, AuthKeys.REFRESH, AuthKeys.EXPIRES, AuthKeys.SESSION), rig.store.writes.map { it.key }.toSet())
+                // rev 3: the INV-16 refresh marker is part of the refresh (written before, removed once the pair confirmed).
+                assertEquals("persist the rotated pair and NOTHING else", setOf(AuthKeys.ACCESS, AuthKeys.REFRESH, AuthKeys.EXPIRES, AuthKeys.SESSION, AuthKeys.REFRESH_INFLIGHT), rig.store.writes.map { it.key }.toSet())
+                assertNull("the marker is gone once the rotated pair confirmed", rig.store.plain[AuthKeys.REFRESH_INFLIGHT])
                 assertEquals("rA'", rig.store.secure[AuthKeys.REFRESH])
                 assertNull("in-memory user uninstalled", rig.auth.currentUser)
                 assertEquals("stop the cron", 1, rig.cron.disarms)
@@ -741,18 +810,23 @@ class AuthMachineConformanceTest {
         },
         "refresh_ok.unrouted_drop" to {
             runBlocking {
-                val rig = anonymousRig()
-                val gate = Gate()
-                rig.transport.on("/auth-service/token/refresh") { gate.await(); refreshEnvelope(uA, tokA(), "rA'") }
-                val refresh = async(Dispatchers.Default) { rig.auth.getAccessToken(forceRefresh = true) }
-                withTimeout(5_000) { gate.opened.await() }
-                rig.auth.signOut()
-                assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
-                val mark = rig.store.writes.size
-                gate.release()
-                assertNull(withTimeout(5_000) { refresh.await() })
-                assertEquals("a refresh that landed after signOut installs NOTHING (P16)", mark, rig.store.writes.size)
-                assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status()); assertNull(rig.store.secure[AuthKeys.REFRESH])
+                // ⚠ Pin converted back (step-2, decision C): a GUEST again too. Under J.1 a guest's signOut() held it, so its
+                // late rotation was ROUTED to the held slot; now its token is dropped, so the late rotation is DROPPED.
+                for (rig in listOf(identifiedRig(), anonymousRig())) {
+                    val gate = Gate()
+                    val u = rig.auth.currentUser!!
+                    rig.transport.on("/auth-service/token/refresh") { gate.await(); refreshEnvelope(u, if (u.isAnonymous) tokA() else tokB(), "late'") }
+                    val refresh = async(Dispatchers.Default) { rig.auth.getAccessToken(forceRefresh = true) }
+                    withTimeout(5_000) { gate.opened.await() }
+                    rig.auth.signOut()
+                    assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
+                    val mark = rig.store.writes.size
+                    gate.release()
+                    assertNull(withTimeout(5_000) { refresh.await() })
+                    assertEquals("a refresh that landed after signOut installs NOTHING (P16)", mark, rig.store.writes.size)
+                    assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status()); assertNull(rig.store.secure[AuthKeys.REFRESH])
+                    assertTrue("nothing held", rig.auth.getHeldGuests().isEmpty())
+                }
             }
         },
         "refresh_dead.current" to {
@@ -760,8 +834,11 @@ class AuthMachineConformanceTest {
                 // 4.26.1: `reason` is SESSION_EXPIRED for EVERY dead verdict (4.25.0's value — a listener
                 // matching it must still see "deleted elsewhere" / "revoked"); the server's detail is the
                 // separate `endReason`, null iff the server sent none.
+                // ⚠ Pin converted (rev 3, decision D; s58.415, G1): a GUEST on anything but a server-confirmed `deleted` is
+                // refresh_dead.current_guest_quarantine — those verdicts drive an IDENTIFIED account here; a guest is driven
+                // only with `deleted` (+ the guest `deleted` case runs once more below with the hint asserted).
                 for ((endReason, expected) in listOf("revoked" to AuthSignedOutReason.SESSION_EXPIRED, "deleted" to AuthSignedOutReason.SESSION_EXPIRED, "evicted" to AuthSignedOutReason.SESSION_EXPIRED, "expired" to AuthSignedOutReason.SESSION_EXPIRED, "reuse" to AuthSignedOutReason.SESSION_EXPIRED, "unknown" to AuthSignedOutReason.SESSION_EXPIRED, null to AuthSignedOutReason.SESSION_EXPIRED)) {
-                    val rig = anonymousRig()
+                    val rig = if (endReason == "deleted") anonymousRig() else identifiedRig()
                     rig.transport.enqueue("/auth-service/token/refresh", deadRefresh(endReason))
                     assertNull(rig.auth.getAccessToken(forceRefresh = true))
                     assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
@@ -772,33 +849,64 @@ class AuthMachineConformanceTest {
                     assertFalse("no anon-id rotation", rig.wipes.single().rotateDeviceId)
                     assertNull(rig.store.secure[AuthKeys.REFRESH]); assertNull(rig.store.secure[AuthKeys.SESSION])
                 }
+                // (s58.415, G2) the guest's refresh carried its access token as accessTokenHint.
+                val hinted = anonymousRig(); hinted.transport.enqueue("/auth-service/token/refresh", deadRefresh("deleted"))
+                hinted.auth.getAccessToken(forceRefresh = true)
+                assertEquals(tokA(), hinted.transport.sent("/auth-service/token/refresh").single().body!!["accessTokenHint"])
+                assertNull("deleted → nothing kept", hinted.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
                 // from UNKNOWN: the gap-fill died → signed_out, never a mint
                 val limbo = limboRig()
-                limbo.transport.enqueue("/auth-service/token/refresh", deadRefresh("expired"))
+                limbo.transport.enqueue("/auth-service/token/refresh", deadRefresh("deleted"))
                 assertTrue(limbo.auth.ensureSession().isSuccess.not() || limbo.transport.count("/auth-service/anonymous") <= 1)
                 assertEquals(listOf("signed_out"), limbo.eventNames.filter { it == "signed_out" })
             }
         },
         "refresh_dead.held_slot" to {
             runBlocking {
-                for ((endReason, released) in listOf("deleted" to true, "revoked" to true, "expired" to true, "reuse" to false, null to false)) {
-                    val store = RecordingStore(); store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
+                // ⚠ Converted (s58.415, G1): `revoked` / `expired` released the slot before; ONLY `deleted` does now, and every
+                // other verdict MOVES the token to a free quarantine slot (confirmed), then releases the held slot by occupant.
+                for ((endReason, released) in listOf("deleted" to true, "revoked" to false, "expired" to false, "reuse" to false, "unknown" to false, null to false)) {
+                    val store = RecordingStore(); store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10, accessToken = "at-g1"))
                     val rig = Rig(store = store)
                     rig.transport.enqueue("/auth-service/token/refresh", deadRefresh(endReason))
                     val r = rig.auth.restoreHeldGuest("g1")
+                    assertEquals("(G2) the slot's access token rides as accessTokenHint", "at-g1", rig.transport.sent("/auth-service/token/refresh").single().body!!["accessTokenHint"])
+                    assertNull(store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
                     if (released) {
                         assertTrue("$endReason releases", r.exceptionOrNull() is SendoraCloudAuthError.HeldGuestGone)
                         assertEquals(listOf("guest_released"), rig.eventNames)
                         val e = rig.events.single() as AuthStateChange.GuestReleased
                         assertEquals(GuestReleasedReason.DEAD, e.reason); assertEquals(endReason, e.endReason); assertEquals("g1", e.userId)
-                        assertNull(store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+                        assertNull(store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
                     } else {
                         val err = r.exceptionOrNull() as SendoraCloudAuthError
-                        assertTrue("$endReason keeps the slot: retryable restore_failed", err is SendoraCloudAuthError.RestoreFailed && err.retryable)
-                        assertEquals(emptyList<String>(), rig.eventNames)
-                        assertNotNull(store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+                        assertTrue("$endReason: retryable restore_failed", err is SendoraCloudAuthError.RestoreFailed && err.retryable)
+                        // (s58.415, Batch C5) guest_released{quarantined, endReason} THEN guest_quarantined{userId, endReason}.
+                        assertEquals(listOf("guest_released", "guest_quarantined"), rig.eventNames)
+                        val rel = rig.events[0] as AuthStateChange.GuestReleased
+                        assertEquals(GuestReleasedReason.QUARANTINED, rel.reason); assertEquals(endReason, rel.endReason)
+                        assertEquals(endReason ?: "unknown", (rig.events[1] as AuthStateChange.GuestQuarantined).endReason)
+                        val q = JSONObject(store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] as String)
+                        assertEquals("rG1", q.getString("refreshToken")); assertEquals("g1", q.getString("userId")); assertEquals("at-g1", q.getString("accessToken"))
+                        assertEquals(listOf("g1"), rig.auth.getQuarantinedGuests().map { g -> g.userId })
+                        val qIdx = store.writes.indexOfFirst { w -> w.key == AuthKeys.QUARANTINE_SLOT_KEYS[0] && w.value != null }
+                        val relIdx = store.writes.indexOfFirst { w -> w.key == AuthKeys.HELD_SLOT_KEYS[0] && w.value == null }
+                        assertTrue("quarantined FIRST, then the held slot released", qIdx in 0 until relIdx)
                     }
                 }
+                // No free quarantine slot → the held slot is KEPT with autoRestore:false (confirmed); never presented again by
+                // auto-restore / ensureSession().
+                val store = RecordingStore(); store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
+                for (i in 0 until 3) store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[i]] = qrec("q$i", "rq$i", at = i.toLong())
+                val rig = Rig(store = store)
+                rig.transport.enqueue("/auth-service/token/refresh", deadRefresh("revoked"))
+                assertTrue(rig.auth.restoreHeldGuest("g1").exceptionOrNull() is SendoraCloudAuthError.RestoreFailed)
+                assertFalse(store.heldJson(0)!!.getBoolean("autoRestore")); assertEquals("rG1", store.heldJson(0)!!.getString("refreshToken"))
+                assertEquals("the full quarantine is untouched", listOf("q0", "q1", "q2"), (0 until 3).map { i -> JSONObject(store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[i]] as String).getString("userId") })
+                assertEquals(emptyList<String>(), rig.eventNames)
+                rig.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("fresh", true), jwt("fresh", "s"), "rF"))
+                assertEquals("ensureSession() mints — the kept slot is never presented again", "fresh", rig.auth.ensureSession().getOrThrow().id)
+                assertEquals(1, rig.transport.count("/auth-service/token/refresh"))
             }
         },
         "refresh_transient.backoff" to {
@@ -808,23 +916,39 @@ class AuthMachineConformanceTest {
                     rig.transport.enqueue("/auth-service/token/refresh", response)
                     assertNull(rig.auth.getAccessToken(forceRefresh = true))
                     assertEquals("NO identity change", AuthStatus.ANONYMOUS, rig.auth.status())
-                    assertEquals("rA", rig.auth.getRefreshToken()); assertEquals(emptyList<String>(), rig.eventNames); assertEquals(0, rig.store.writes.size)
+                    // rev 3: the only write is the INV-16 marker, and it is KEPT (the server may have rotated); a grace
+                    // retry with the SAME token is armed.
+                    assertEquals("rA", rig.auth.getRefreshToken()); assertEquals(emptyList<String>(), rig.eventNames)
+                    assertEquals(emptyList<StoreWrite>(), rig.store.writes.filter { it.key != AuthKeys.REFRESH_INFLIGHT })
+                    assertNotNull(rig.store.plain[AuthKeys.REFRESH_INFLIGHT]); assertEquals(1, rig.scheduler.pending)
                 }
             }
         },
         "sign_out.local_first" to {
             runBlocking {
-                val rig = anonymousRig()
-                rig.store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
-                val r = Rig(store = rig.store)
-                r.transport.on("/auth-service/token/revoke") { null } // the revoke hangs/fails — the user is still out
-                r.auth.signOut()
-                assertEquals(AuthStatus.SIGNED_OUT, r.auth.status())
-                assertEquals(listOf("signed_out"), r.eventNames); assertEquals(AuthSignedOutReason.USER, (r.events.single() as AuthStateChange.SignedOut).reason)
-                assertEquals("rA", r.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
-                assertEquals(AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true), r.wipes.single())
-                assertNotNull("KEEP held slots", r.store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
-                assertTrue(r.store.writes.none { it.key.startsWith("auth_held_") })
+                // ⚠ Pin converted back (step-2, operator decision C 2026-10-26, replaces J.1): a GUEST and an ACCOUNT sign
+                // out the same way — the guest's token is dropped (clear + revoke), never held. Rev 3 had narrowed this row
+                // to identified (the guest went to the removed `sign_out.guest_holds`).
+                for ((who, rig) in listOf("guest" to anonymousRig(), "account" to identifiedRig())) {
+                    val sent = rig.auth.getRefreshToken()!!
+                    rig.store.seedHeld(0, heldSlotJson("g1", "rG1", heldAt = 10))
+                    val r = Rig(store = rig.store)
+                    r.transport.on("/auth-service/token/revoke") { null } // the revoke hangs/fails — the user is still out
+                    r.auth.signOut()
+                    assertEquals(AuthStatus.SIGNED_OUT, r.auth.status())
+                    assertNull("$who: cleared immediately (local-first)", r.store.secure[AuthKeys.REFRESH]); assertNull(r.store.secure[AuthKeys.SESSION])
+                    assertEquals("$who: signed_out{reason:'user'} ONLY (no guest_held)", emitNames(it), r.eventNames)
+                    assertEquals(AuthSignedOutReason.USER, (r.events.single() as AuthStateChange.SignedOut).reason)
+                    assertEquals("$who: fire-and-forget revoke of ITS token", sent, r.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+                    assertEquals("$who: a plain signOut() never erases server-side", 0, r.transport.count("/auth-service/guest/discard"))
+                    assertEquals(AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true), r.wipes.single())
+                    assertNotNull("KEEP held slots", r.store.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+                    assertEquals("$who: nothing new is held", listOf("g1"), r.auth.getHeldGuests().map { g -> g.userId })
+                    assertTrue(r.store.writes.none { w -> w.key.startsWith("auth_held_") })
+                }
+                // RESET on a guest is the same sign-out row (+ the queue): dropped and revoked, never held.
+                val r3 = anonymousRig(); r3.auth.resetSession(includeHeldGuests = false)
+                assertNull(r3.store.heldJson(0)); assertEquals("rA", r3.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
             }
         },
         "delete.account" to {
@@ -963,9 +1087,362 @@ class AuthMachineConformanceTest {
                 assertTrue(rig.events.drop(1).all { (it as AuthStateChange.GuestReleased).reason == GuestReleasedReason.RESET })
                 assertEquals("NO server delete", 0, rig.transport.count("/auth-service/guest/discard"))
                 // in withheld: RESET = DISCARD_WITHHELD + queue clear
+                // ⚠ Converted (s58.415, G4): the withheld GUEST is moved to a held slot (never revoked) — 1 + 1 held now.
                 val w = withheldRig()
                 w.auth.resetSession(includeHeldGuests = false)
-                assertEquals(AuthStatus.SIGNED_OUT, w.auth.status()); assertTrue(w.wipes.single().clearQueue); assertEquals(1, w.auth.heldGuests().size)
+                assertEquals(AuthStatus.SIGNED_OUT, w.auth.status()); assertTrue(w.wipes.single().clearQueue); assertEquals(2, w.auth.heldGuests().size)
+                assertEquals(0, w.transport.count("/auth-service/token/revoke"))
+            }
+        },
+        // ── ADR-033 rev 3 §3.8 — durability ────────────────────────────────────
+        "hydrate.read_error" to {
+            runBlocking {
+                // INV-17: the refresh token's READ errors (a value the encrypted store cannot decrypt right now). It IS on disk.
+                val store = RecordingStore(); store.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                store.readErrors += AuthKeys.REFRESH
+                val before = store.snapshot()
+                val rig = Rig(store = store)
+                assertEquals("a read error → UNKNOWN, never SIGNED_OUT", AuthStatus.UNKNOWN, rig.auth.status())
+                val replay = mutableListOf<AuthStateChange>()
+                rig.auth.onAuthStateChanged { replay += it }
+                assertEquals(emitNames(it), replay.map { e -> e.event })
+                val initial = replay.single() as AuthStateChange.Initial
+                assertTrue("initial{status:'unknown', storageUnavailable:true}", initial.status == AuthStatus.UNKNOWN && initial.storageUnavailable)
+                assertEquals("NOTHING written or removed (no stale-blob clear, no write-forward)", emptyList<StoreWrite>(), store.writes)
+                assertEquals(before, store.snapshot())
+                assertEquals("no cron", 0, rig.cron.arms)
+                // A queued MINT while the device is LOCKED waits the window, then rejects STORAGE_UNAVAILABLE — never a mint
+                // over the unreadable session. (step-2 T2: only a LOCKED device keeps the hold; see the permanent case below.)
+                rig.unlocked = false
+                rig.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("fresh", true), jwt("fresh", "s"), "rF"))
+                val t0 = rig.now
+                val err = rig.auth.signInAnonymously().exceptionOrNull() as SendoraCloudAuthError
+                assertEquals("STORAGE_UNAVAILABLE", err.code); assertEquals(SendoraCloudAuthErrorKind.NETWORK, err.kind); assertTrue(err.retryable)
+                assertTrue("it waited the fixture's queue window", rig.now - t0 >= fixture.getLong("storageUnavailableQueueMs"))
+                assertEquals(0, rig.transport.count("/auth-service/anonymous")); assertEquals(emptyList<StoreWrite>(), store.writes)
+                // Every other session-installing verb queues the same way.
+                assertEquals("STORAGE_UNAVAILABLE", rig.auth.signIn("b@x.io", "pw").code()); assertEquals(0, rig.transport.requests.size)
+                rig.unlocked = true
+                // The device unlocks: the next verb re-reads and the ORIGINAL guest is the session, nothing minted.
+                store.readErrors.clear()
+                assertEquals(uA.id, rig.auth.ensureSession().getOrThrow().id)
+                assertEquals(AuthStatus.ANONYMOUS, rig.auth.status()); assertEquals(0, rig.transport.count("/auth-service/anonymous"))
+                assertEquals("rA", store.secure[AuthKeys.REFRESH])
+                // (step-2 T2) The same read failing for the WHOLE window while the device is UNLOCKED is given up (read as
+                // absent). ⚠ Converted (s58.415, Batch C2): the verb no longer proceeds over it — STORAGE_UNAVAILABLE, nothing
+                // sent, nothing written (Codex #3: ten seconds do not prove the bytes are not a guest's only credential).
+                val sp = RecordingStore(); sp.seedLegacySession(uA, tokA(), "rA-perm", 2_000_000_000_000L); sp.readErrors += AuthKeys.REFRESH
+                val rp = Rig(store = sp)
+                rp.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("after-permanent", true), jwt("after-permanent", "s"), "rP"))
+                val tp = rp.now
+                assertEquals("STORAGE_UNAVAILABLE", rp.auth.signInAnonymously().code())
+                assertTrue(rp.now - tp >= fixture.getLong("storageUnavailableQueueMs")); assertEquals(0, rp.transport.count("/auth-service/anonymous"))
+                assertEquals("the unreadable token untouched", "rA-perm", sp.secure[AuthKeys.REFRESH])
+                // A held slot whose read errors is RESERVED: not listed, never handed to a new hold, byte-identical.
+                val s2 = RecordingStore(); s2.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                s2.seedHeld(0, heldSlotJson("x", "rX", heldAt = 1)); s2.readErrors += AuthKeys.HELD_SLOT_KEYS[0]
+                val r2 = Rig(store = s2)
+                assertEquals(AuthStatus.ANONYMOUS, r2.auth.status()); assertTrue(r2.auth.getHeldGuests().isEmpty())
+                r2.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("g2", true), jwt("g2", "s2"), "rG2"))
+                r2.auth.signInAnonymously(forceNew = true).getOrThrow()
+                assertEquals(heldSlotJson("x", "rX", heldAt = 1), s2.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+                assertEquals("the hold skipped the unreadable slot 0", uA.id, s2.heldJson(1)!!.getString("userId"))
+                // …and it counts toward T: 2 more holds fill the cap (reserved + 3 held + current = K).
+                for (i in 3..4) {
+                    r2.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("g$i", true), jwt("g$i", "s$i"), "rG$i"))
+                    r2.auth.signInAnonymously(forceNew = true).getOrThrow()
+                }
+                assertTrue("T counts the reserved slot", r2.auth.signInAnonymously(forceNew = true).exceptionOrNull() is SendoraCloudAuthError.HeldGuestLimit)
+                assertEquals(heldSlotJson("x", "rX", heldAt = 1), s2.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+            }
+        },
+        "hydrate.refresh_inflight" to {
+            runBlocking {
+                val store = RecordingStore(); store.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                store.plain[AuthKeys.REFRESH_INFLIGHT] = """{"v":1,"sid":"sid-A","startedAt":1}"""
+                val rig = Rig(store = store)
+                assertEquals("installed as hydrate.coherent_match does", AuthStatus.ANONYMOUS, rig.auth.status())
+                val replay = mutableListOf<AuthStateChange>()
+                rig.auth.onAuthStateChanged { replay += it }
+                assertEquals("initial", replay.first().event)
+                rig.transport.on("/auth-service/token/refresh") { req -> refreshEnvelope(uA, tokA(), "${req.body!!["refreshToken"]}-rot") }
+                assertEquals("a refresh is scheduled AT ONCE (not left to the cron)", listOf(rig.now), rig.scheduler.dueTimes)
+                rig.scheduler.runDue()
+                assertEquals("refreshed with the token on disk", listOf("rA"), rig.transport.sent("/auth-service/token/refresh").map { r -> r.body!!["refreshToken"] })
+                assertEquals("rA-rot", store.secure[AuthKeys.REFRESH])
+                assertNull("the marker is removed once the rotated pair confirmed", store.plain[AuthKeys.REFRESH_INFLIGHT])
+                // No marker → no hydrate-time refresh (the cron decides).
+                val s2 = RecordingStore(); s2.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                assertEquals(0, Rig(store = s2).scheduler.pending)
+                // A marker with no session left is dropped.
+                val s3 = RecordingStore(); s3.plain[AuthKeys.REFRESH_INFLIGHT] = "{}"
+                Rig(store = s3); assertNull(s3.plain[AuthKeys.REFRESH_INFLIGHT])
+            }
+        },
+        "refresh_ok.write_failed" to {
+            runBlocking {
+                val rig = anonymousRig()
+                rig.transport.on("/auth-service/token/refresh") { req -> refreshEnvelope(uA, tokA(), "${req.body!!["refreshToken"]}-rot") }
+                // The secure session record never confirms (disk full mid-rotation); the plain-tier marker does.
+                rig.store.durable = { it == AuthKeys.REFRESH_INFLIGHT }
+                assertNotNull("the session keeps working on the in-memory pending commit", rig.auth.getAccessToken(forceRefresh = true))
+                assertEquals(AuthStatus.ANONYMOUS, rig.auth.status()); assertEquals("rA-rot", rig.auth.getRefreshToken())
+                assertNotNull("the marker is KEPT while the write is unconfirmed", rig.store.plain[AuthKeys.REFRESH_INFLIGHT])
+                assertEquals(emitNames(it), rig.eventNames)
+                // The store recovers: the next tick retries the WRITE — never a second rotation.
+                rig.store.durable = { true }
+                (rig.cron.tick ?: error("cron not armed"))()
+                assertNull("the retried write confirmed → marker removed", rig.store.plain[AuthKeys.REFRESH_INFLIGHT])
+                assertEquals("rA-rot", rig.store.secure[AuthKeys.REFRESH])
+                assertEquals("exactly ONE /token/refresh", 1, rig.transport.count("/auth-service/token/refresh"))
+                // …and an identity verb lands a pending commit BEFORE it builds on the session.
+                val r2 = anonymousRig()
+                r2.transport.on("/auth-service/token/refresh") { req -> refreshEnvelope(uA, tokA(), "${req.body!!["refreshToken"]}-rot") }
+                r2.store.durable = { it == AuthKeys.REFRESH_INFLIGHT }
+                r2.auth.getAccessToken(forceRefresh = true)
+                r2.store.durable = { true }
+                r2.transport.enqueue("/auth-service/login", sessionEnvelope(uB, tokB(), "rB"))
+                r2.auth.signIn("b@x.io", "pw").getOrThrow()
+                assertEquals("the held guest carries R2, which reached the disk first", "rA-rot", r2.store.heldJson(0)!!.getString("refreshToken"))
+                assertNull(r2.store.plain[AuthKeys.REFRESH_INFLIGHT])
+                // A marker that cannot be written ABORTS the refresh: nothing is sent.
+                val r3 = anonymousRig(); r3.store.durable = { it != AuthKeys.REFRESH_INFLIGHT }
+                assertNull(r3.auth.getAccessToken(forceRefresh = true)); assertEquals(0, r3.transport.count("/auth-service/token/refresh"))
+            }
+        },
+        "refresh_outcome_unknown.retry" to {
+            runBlocking {
+                val offsets = (0 until fixture.getJSONArray("refreshRetryOffsetsMs").length()).map { i -> fixture.getJSONArray("refreshRetryOffsetsMs").getLong(i) }
+                // The answer is lost after the server rotated: the SAME token is retried at the first offset.
+                val rig = anonymousRig()
+                var n = 0
+                rig.transport.on("/auth-service/token/refresh") { if (++n == 1) null else refreshEnvelope(uA, tokA(), "rA-rot") }
+                val t0 = rig.now
+                assertNull(rig.auth.getAccessToken(forceRefresh = true))
+                assertEquals("NO identity change", AuthStatus.ANONYMOUS, rig.auth.status()); assertEquals("rA", rig.auth.getRefreshToken())
+                assertNotNull("a lost answer keeps the marker", rig.store.plain[AuthKeys.REFRESH_INFLIGHT])
+                assertEquals(listOf(t0 + offsets[0]), rig.scheduler.dueTimes)
+                rig.scheduler.advance(offsets[0])
+                assertEquals(listOf("rA", "rA"), rig.transport.sent("/auth-service/token/refresh").map { r -> r.body!!["refreshToken"] })
+                assertEquals("rA-rot", rig.store.secure[AuthKeys.REFRESH]); assertNull(rig.store.plain[AuthKeys.REFRESH_INFLIGHT])
+                assertEquals(emitNames(it), rig.eventNames)
+                // Every attempt lost: one per offset FROM THE FIRST ATTEMPT, inside the deadline, then the cron.
+                val r2 = anonymousRig()
+                val at = mutableListOf<Long>()
+                r2.transport.on("/auth-service/token/refresh") { at += r2.now; null }
+                val s0 = r2.now
+                r2.auth.getAccessToken(forceRefresh = true)
+                r2.scheduler.advance(10 * 60_000L)
+                assertEquals(listOf(0L) + offsets, at.map { t -> t - s0 })
+                assertTrue(offsets.last() <= fixture.getLong("refreshRetryDeadlineMs"))
+                assertEquals(AuthStatus.ANONYMOUS, r2.auth.status()); assertEquals(0, r2.scheduler.pending)
+            }
+        },
+        "refresh_dead.current_guest_quarantine" to {
+            runBlocking {
+                val rig = anonymousRig()
+                rig.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                assertNull(rig.auth.getAccessToken(forceRefresh = true))
+                assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
+                assertEquals(emitNames(it), rig.eventNames)
+                assertEquals(listOf("guest_quarantined", "signed_out"), rig.eventNames)
+                val q = rig.events[0] as AuthStateChange.GuestQuarantined
+                assertEquals(uA.id, q.userId); assertEquals("reuse", q.endReason)
+                val so = rig.events[1] as AuthStateChange.SignedOut
+                assertEquals(AuthSignedOutReason.SESSION_EXPIRED, so.reason); assertEquals("reuse", so.endReason)
+                val slot = JSONObject(rig.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] as String)
+                assertEquals(1, slot.getInt("v")); assertEquals(uA.id, slot.getString("userId")); assertEquals("rA", slot.getString("refreshToken")); assertEquals(PROJECT_A, slot.getString("project"))
+                val qIdx = rig.store.writes.indexOfFirst { w -> w.key == AuthKeys.QUARANTINE_SLOT_KEYS[0] && w.value != null }
+                val clearIdx = rig.store.writes.indexOfFirst { w -> w.key == AuthKeys.REFRESH && w.value == null }
+                assertTrue("the quarantine slot is written FIRST, then the session clears", qIdx in 0 until clearIdx)
+                assertEquals("stop the cron", 1, rig.cron.disarms); assertFalse("no anon-id rotation", rig.wipes.single().rotateDeviceId)
+                assertTrue("NOT held — not counted in T", rig.auth.getHeldGuests().isEmpty())
+                assertEquals(listOf(uA.id), rig.auth.getQuarantinedGuests().map { g -> g.userId })
+                // Never auto-restored, never refreshed in the background: the next ensureSession() mints fresh.
+                rig.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("fresh", true), jwt("fresh", "s"), "rF"))
+                assertEquals("fresh", rig.auth.ensureSession().getOrThrow().id)
+                assertEquals(1, rig.transport.count("/auth-service/token/refresh")); assertNotNull(rig.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
+                // Not in T: a current guest + 3 held + 3 quarantined is T = 4 < K — a forceNew mint (which needs a free
+                // held slot for the current guest) still goes through.
+                val s2 = RecordingStore(); s2.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                for (i in 0 until 3) s2.secure[AuthKeys.QUARANTINE_SLOT_KEYS[i]] = qrec("q$i", "rq$i", at = i.toLong())
+                for (i in 0 until 3) s2.seedHeld(i, heldSlotJson("h$i", "rh$i", heldAt = i.toLong(), autoRestore = false))
+                val r2 = Rig(store = s2)
+                r2.transport.enqueue("/auth-service/anonymous", sessionEnvelope(user("m", true), jwt("m", "s"), "rM"))
+                assertEquals("quarantine slots are not counted in T", "m", r2.auth.signInAnonymously(forceNew = true).getOrThrow().id)
+                // A quarantine write that does not confirm clears NOTHING.
+                val r3 = anonymousRig(); r3.store.durable = { k -> !k.startsWith("auth_quarantine_") }
+                r3.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                r3.auth.getAccessToken(forceRefresh = true)
+                assertEquals(AuthStatus.ANONYMOUS, r3.auth.status()); assertEquals("rA", r3.store.secure[AuthKeys.REFRESH]); assertEquals(emptyList<String>(), r3.eventNames)
+                // ⚠ Converted (s58.415): all Q full → NOTHING is overwritten (the oldest may still be recoverable, ADR-036
+                // amended) — it used to overwrite the oldest readable slot. The session is KEPT and the refresh backs off (T6);
+                // a torn (reserved) slot is never touched either.
+                val s4 = RecordingStore(); s4.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                s4.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = "{ torn"
+                s4.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]] = qrec("old", "rOld", at = 1)
+                s4.secure[AuthKeys.QUARANTINE_SLOT_KEYS[2]] = qrec("new", "rNew", at = 9)
+                val before4 = s4.snapshot()
+                val r4 = Rig(store = s4)
+                r4.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                r4.auth.getAccessToken(forceRefresh = true)
+                assertEquals(AuthStatus.ANONYMOUS, r4.auth.status()); assertEquals("rA", s4.secure[AuthKeys.REFRESH])
+                for (k in AuthKeys.QUARANTINE_SLOT_KEYS) assertEquals("$k untouched", before4["secure:$k"], s4.secure[k])
+                assertEquals(emptyList<String>(), r4.eventNames)
+                assertNull("…and it backs off (no immediate re-send)", r4.auth.getAccessToken(forceRefresh = true)); assertEquals(1, r4.transport.count("/auth-service/token/refresh"))
+                // (s58.415, G1) EVERY dead verdict but `deleted` quarantines a guest — with its endReason in both events.
+                for (reason in listOf("revoked", "expired", "unknown", null)) {
+                    val g = anonymousRig()
+                    g.transport.enqueue("/auth-service/token/refresh", deadRefresh(reason))
+                    g.auth.getAccessToken(forceRefresh = true)
+                    assertEquals("$reason", listOf("guest_quarantined", "signed_out"), g.eventNames)
+                    assertEquals(reason ?: "unknown", (g.events[0] as AuthStateChange.GuestQuarantined).endReason)
+                    assertEquals(reason, (g.events[1] as AuthStateChange.SignedOut).endReason)
+                    val q = JSONObject(g.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] as String)
+                    assertEquals("rA", q.getString("refreshToken")); assertEquals("(G2) the access token is kept with it", tokA(), q.getString("accessToken"))
+                }
+                // (s58.415) An owner the SDK cannot determine (UNKNOWN: no readable user, no access token) is treated as a
+                // guest: quarantined under `unknown:<16 hex of sha256(refreshToken)>`.
+                val limbo = limboRig()
+                limbo.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                limbo.auth.ensureSession()
+                val lq = JSONObject(limbo.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] as String)
+                assertEquals("rA", lq.getString("refreshToken"))
+                assertEquals(com.sendoracloud.sdk.internal.unknownOccupant("rA"), lq.getString("userId"))
+                assertTrue(lq.getString("userId").matches(Regex("unknown:[0-9a-f]{16}")))
+                // An IDENTIFIED account (readable claim says so) on reuse still clears (FS6 boundary).
+                val idr = identifiedRig(); idr.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                idr.auth.getAccessToken(forceRefresh = true)
+                assertEquals(listOf("signed_out"), idr.eventNames); assertNull(idr.store.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
+            }
+        },
+        // ⚠ `sign_out.guest_holds` was REMOVED from the fixture (operator decision C, 2026-10-26): a guest's plain
+        // signOut() drops its token like an account's (`sign_out.local_first` drives both). Its J.1 assertions (held with
+        // autoRestore:false, no revoke, a hold that does not confirm throws STORAGE_UNAVAILABLE) are gone with it.
+        "sign_out.deferred_unreadable" to {
+            runBlocking {
+                // T9: storage unreadable → delete NOTHING, never throw, run the sign-out once storage is readable.
+                val store = RecordingStore(); store.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+                store.readErrors += AuthKeys.REFRESH
+                val rig = Rig(store = store)
+                assertEquals("precondition: unknown{storageUnavailable}", AuthStatus.UNKNOWN, rig.auth.status())
+                val before = store.snapshot()
+                rig.auth.signOut() // must not throw
+                assertEquals("signOut() deletes NOTHING while unreadable", before, store.snapshot())
+                assertEquals("…sends nothing", 0, rig.transport.requests.size); assertEquals("…emits nothing", emptyList<String>(), rig.eventNames)
+                assertTrue("…and wipes nothing", rig.wipes.isEmpty())
+                // The device unlocks; the next re-read runs the deferred sign-out.
+                store.readErrors.clear()
+                assertTrue(rig.auth.recoverStorage())
+                rig.scheduler.runDue()
+                assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status()); assertNull(store.secure[AuthKeys.REFRESH])
+                assertEquals("rA", rig.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+                assertEquals("ONE signed_out{reason:'user'} — no signed_in for the recovered session first", listOf("signed_out"), rig.eventNames)
+                assertEquals(AuthSignedOutReason.USER, (rig.events.single() as AuthStateChange.SignedOut).reason)
+                // signOut(discardGuest = true) while unreadable: an erasure is never deferred silently — typed, nothing changed.
+                val s2 = RecordingStore(); s2.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L); s2.readErrors += AuthKeys.REFRESH
+                val r2 = Rig(store = s2)
+                val before2 = s2.snapshot()
+                assertEquals("STORAGE_UNAVAILABLE", (runCatching { r2.auth.signOut(discardGuest = true) }.exceptionOrNull() as? SendoraCloudAuthError)?.code)
+                assertEquals(before2, s2.snapshot()); assertEquals(0, r2.transport.requests.size)
+                // LIMBO_A (a readable token, an unreadable user): cleared + revoked at once.
+                val limbo = limboRig()
+                limbo.auth.signOut()
+                assertEquals(AuthStatus.SIGNED_OUT, limbo.auth.status()); assertNull(limbo.store.secure[AuthKeys.REFRESH])
+                assertEquals("rA", limbo.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+                assertEquals(listOf("signed_out"), limbo.eventNames)
+            }
+        },
+        "sign_out.discard_guest" to {
+            runBlocking {
+                for (response in listOf(okEnvelope(mapOf("userId" to uA.id, "status" to "purged")), errorEnvelope("NOT_FOUND", 404))) {
+                    val rig = anonymousRig()
+                    rig.transport.enqueue("/auth-service/guest/discard", response)
+                    rig.auth.signOut(discardGuest = true)
+                    assertEquals("rA", rig.transport.sent("/auth-service/guest/discard").single().body!!["refreshToken"])
+                    assertTrue("nothing held", rig.auth.getHeldGuests().isEmpty() && rig.store.heldJson(0) == null)
+                    assertEquals("erased → nothing to revoke", 0, rig.transport.count("/auth-service/token/revoke"))
+                    assertEquals(emitNames(it), rig.eventNames); assertEquals(AuthSignedOutReason.USER, (rig.events.single() as AuthStateChange.SignedOut).reason)
+                    assertEquals(AuthStatus.SIGNED_OUT, rig.auth.status())
+                }
+                // A refused discard still clears locally, revokes, then throws.
+                val r2 = anonymousRig()
+                r2.transport.enqueue("/auth-service/guest/discard", errorEnvelope("INTERNAL", 500))
+                val e = runCatching { r2.auth.signOut(discardGuest = true) }.exceptionOrNull()
+                assertTrue(e is SendoraCloudAuthError); assertEquals(AuthStatus.SIGNED_OUT, r2.auth.status())
+                assertEquals("rA", r2.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+                // A plain signOut() never reaches /guest/discard; over an identified session the flag changes nothing.
+                val r3 = identifiedRig(); r3.auth.signOut(discardGuest = true)
+                assertEquals(0, r3.transport.count("/auth-service/guest/discard")); assertEquals("rB", r3.transport.sent("/auth-service/token/revoke").single().body!!["refreshToken"])
+            }
+        },
+        "recover_quarantined.as_restore" to {
+            runBlocking {
+                // OK → installed like a restore, then the slot released (install BEFORE release).
+                val s = RecordingStore(); s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("qg", "q-rt")
+                val rig = Rig(store = s)
+                rig.transport.on("/auth-service/token/refresh") { req -> refreshEnvelope(user("qg", true), jwt("qg", "sid-qg"), "${req.body!!["refreshToken"]}-rot") }
+                assertEquals(listOf("qg"), rig.auth.getQuarantinedGuests().map { g -> g.userId })
+                assertEquals("qg", rig.auth.recoverQuarantinedGuest("qg").getOrThrow().id)
+                assertEquals(AuthStatus.ANONYMOUS, rig.auth.status()); assertEquals("q-rt-rot", s.secure[AuthKeys.REFRESH])
+                assertEquals(listOf("signed_in", "guest_released"), rig.eventNames)
+                assertEquals(AuthSignedInCause.RESTORE, (rig.events[0] as AuthStateChange.SignedIn).cause)
+                assertEquals(GuestReleasedReason.RESTORED, (rig.events[1] as AuthStateChange.GuestReleased).reason)
+                val installIdx = s.writes.indexOfFirst { w -> w.key == AuthKeys.REFRESH && w.value == "q-rt-rot" }
+                val releaseIdx = s.writes.indexOfLast { w -> w.key == AuthKeys.QUARANTINE_SLOT_KEYS[0] && w.value == null }
+                assertTrue("install BEFORE release", installIdx in 0 until releaseIdx)
+                assertTrue(rig.auth.getQuarantinedGuests().isEmpty())
+                // Over a current guest: the current guest is HELD first.
+                val s1 = RecordingStore(); s1.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L); s1.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("qg", "q-rt")
+                val r1 = Rig(store = s1)
+                r1.transport.on("/auth-service/token/refresh") { refreshEnvelope(user("qg", true), jwt("qg", "sid-qg"), "q-rt-rot") }
+                r1.auth.recoverQuarantinedGuest("qg").getOrThrow()
+                assertEquals(listOf("guest_held", "signed_in", "guest_released"), r1.eventNames); assertEquals(uA.id, s1.heldJson(0)!!.getString("userId"))
+                // reuse → KEPT, retryable QUARANTINE_UNRECOVERABLE, no event.
+                val s2 = RecordingStore(); s2.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("qg", "q-rt")
+                val r2 = Rig(store = s2); r2.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                val e2 = r2.auth.recoverQuarantinedGuest("qg").exceptionOrNull() as SendoraCloudAuthError
+                assertEquals("QUARANTINE_UNRECOVERABLE", e2.code); assertTrue(e2.retryable); assertEquals(SendoraCloudAuthErrorKind.SERVER, e2.kind)
+                assertNotNull(s2.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]]); assertEquals(emptyList<String>(), r2.eventNames)
+                // deleted → released {dead}, held_guest_gone.
+                val s3 = RecordingStore(); s3.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("qg", "q-rt")
+                val r3 = Rig(store = s3); r3.transport.enqueue("/auth-service/token/refresh", deadRefresh("deleted"))
+                assertTrue(r3.auth.recoverQuarantinedGuest("qg").exceptionOrNull() is SendoraCloudAuthError.HeldGuestGone)
+                assertNull(s3.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
+                assertEquals(GuestReleasedReason.DEAD, (r3.events.single() as AuthStateChange.GuestReleased).reason)
+                // Unknown id → typed refusal, no network.
+                assertEquals("QUARANTINED_GUEST_NOT_FOUND", r3.auth.recoverQuarantinedGuest("nope").code()); assertEquals(1, r3.transport.requests.size)
+                // (s58.415, G2) the slot's access token rides as accessTokenHint; (G3) a slot of another origin is never
+                // presented — kept, QUARANTINE_UNRECOVERABLE; (G5) a slot naming the CURRENT user → SLOT_IS_CURRENT.
+                val s5 = RecordingStore()
+                s5.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = JSONObject(qrec("qg", "q-rt")).put("accessToken", "at-q").toString()
+                s5.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]] = JSONObject(qrec("qo", "q-other")).put("origin", "https://elsewhere.example").toString()
+                val r5 = Rig(store = s5, origin = "https://api.sendoracloud.com"); r5.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+                r5.auth.recoverQuarantinedGuest("qg")
+                assertEquals("at-q", r5.transport.sent("/auth-service/token/refresh").single().body!!["accessTokenHint"])
+                assertEquals("QUARANTINE_UNRECOVERABLE", r5.auth.recoverQuarantinedGuest("qo").code()); assertEquals(1, r5.transport.count("/auth-service/token/refresh"))
+                assertNotNull(s5.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]]); assertEquals(listOf("qg"), r5.auth.getQuarantinedGuests().map { g -> g.userId })
+                val s6 = RecordingStore(); s6.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L); s6.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec(uA.id, "rA-old")
+                val r6 = Rig(store = s6)
+                assertEquals("SLOT_IS_CURRENT", r6.auth.recoverQuarantinedGuest(uA.id).code()); assertEquals(0, r6.transport.requests.size)
+            }
+        },
+        "discard_quarantined.slot" to {
+            runBlocking {
+                for ((response, released) in listOf(okEnvelope(mapOf("status" to "purged")) to true, errorEnvelope("NOT_FOUND", 404) to true, errorEnvelope("INTERNAL", 500) to false, null to false)) {
+                    val s = RecordingStore(); s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("qg", "q-rt")
+                    val rig = Rig(store = s)
+                    rig.transport.enqueue("/auth-service/guest/discard", response)
+                    val r = rig.auth.discardQuarantinedGuest("qg")
+                    assertEquals("q-rt", rig.transport.sent("/auth-service/guest/discard").single().body!!["refreshToken"])
+                    assertEquals(released, r.isSuccess)
+                    assertEquals("released=$released", released, s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] == null)
+                    if (released) {
+                        assertEquals(emitNames(it), rig.eventNames)
+                        assertEquals(GuestReleasedReason.DISCARDED, (rig.events.single() as AuthStateChange.GuestReleased).reason)
+                    } else assertEquals(emptyList<String>(), rig.eventNames)
+                }
+                n4OccupantCheck()
             }
         },
         "discard_withheld.precondition_false" to {
@@ -1005,6 +1482,59 @@ class AuthMachineConformanceTest {
             }
         },
     )
+
+    /** A quarantine slot as persisted (`auth_quarantine_<i>`). */
+    private fun qrec(userId: String, refresh: String, at: Long = 5L): String =
+        JSONObject().put("v", 1).put("userId", userId).put("sid", "sid-$userId").put("refreshToken", refresh).put("quarantinedAt", at).put("project", PROJECT_A).toString()
+
+    /**
+     * N4 (rev 3) — release BY OCCUPANT. Quarantine, behaviourally: a discard is in flight for the OLDEST slot when a
+     * `reuse` on the current guest overwrites that very slot; the late 2xx must not empty it. Held, through the
+     * commit funnel itself (no public verb can move a held occupant while a mutex-serialized discard is in flight).
+     */
+    private suspend fun n4OccupantCheck() {
+        // ⚠ Converted (s58.415): a full quarantine is never overwritten any more, so a `reuse` can no longer land in the
+        // slot a discard is in flight for. The race now shows the other half: the quarantine takes a FREE slot (never the
+        // one being discarded), and the late release empties exactly the slot it named. The occupant check itself is
+        // driven through the commit funnel below (QuarantineRelease + Release, mismatching occupants dropped).
+        val s = RecordingStore(); s.seedLegacySession(uA, tokA(), "rA", 2_000_000_000_000L)
+        s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] = qrec("oldest", "rO", at = 1)
+        val rig = Rig(store = s)
+        val gate = Gate()
+        rig.transport.on("/auth-service/guest/discard") { gate.await(); okEnvelope() }
+        rig.transport.enqueue("/auth-service/token/refresh", deadRefresh("reuse"))
+        val discard = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).async { rig.auth.discardQuarantinedGuest("oldest") }
+        withTimeout(5_000) { gate.opened.await() }
+        rig.auth.getAccessToken(forceRefresh = true) // reuse on the current guest → a FREE slot (1), never slot 0
+        assertEquals("oldest", JSONObject(s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]] as String).getString("userId"))
+        assertEquals(uA.id, JSONObject(s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]] as String).getString("userId"))
+        gate.release()
+        withTimeout(5_000) { discard.await() }
+        assertNull("the discard released exactly the slot it named", s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[0]])
+        assertEquals(uA.id, JSONObject(s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]] as String).getString("userId"))
+        assertEquals(listOf("oldest"), rig.events.filterIsInstance<AuthStateChange.GuestReleased>().map { e -> e.userId })
+        // Quarantine: AuthTx.QuarantineRelease names its occupant (userId + quarantinedAt); a mismatch is DROPPED.
+        val qTx = Class.forName("com.sendoracloud.sdk.SendoraCloudAuth\$AuthTx\$QuarantineRelease")
+        val qCtor = qTx.declaredConstructors.single { c -> c.parameterCount == 6 }.also { c -> c.isAccessible = true }
+        val qCommit = SendoraCloudAuth::class.java.declaredMethods.single { m -> m.name == "commit" && m.parameterTypes.singleOrNull() == qTx }.also { m -> m.isAccessible = true }
+        qCommit.invoke(rig.auth, qCtor.newInstance(1, "oldest", GuestReleasedReason.DISCARDED, null, null, false))
+        assertNotNull("quarantine release by occupant: a mismatching userId is DROPPED", s.secure[AuthKeys.QUARANTINE_SLOT_KEYS[1]])
+        // Held: AuthTx.Release names its occupant; a mismatching userId is DROPPED (slot + events untouched).
+        val hs = RecordingStore(); hs.seedHeld(0, heldSlotJson("now-here", "rN", heldAt = 1))
+        val hr = Rig(store = hs)
+        val auth = hr.auth
+        val txClass = Class.forName("com.sendoracloud.sdk.SendoraCloudAuth\$AuthTx\$Release")
+        // (step-2 T14) 6 parameters: the occupant is named by userId AND heldAt (`null` = userId only).
+        val ctor = txClass.declaredConstructors.single { c -> c.parameterCount == 6 }.also { c -> c.isAccessible = true }
+        val tx = ctor.newInstance(0, "was-here", GuestReleasedReason.DISCARDED, null, false, null)
+        val commit = SendoraCloudAuth::class.java.declaredMethods.single { m -> m.name == "commit" && m.parameterTypes.singleOrNull() == txClass }.also { m -> m.isAccessible = true }
+        commit.invoke(auth, tx)
+        assertNotNull("held release by occupant: a mismatching userId is DROPPED", hs.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+        assertEquals(emptyList<String>(), hr.eventNames)
+        val ok = ctor.newInstance(0, "now-here", GuestReleasedReason.DISCARDED, null, false, 1L)
+        commit.invoke(auth, ok)
+        assertNull("…and the matching occupant IS released", hs.secure[AuthKeys.HELD_SLOT_KEYS[0]])
+    }
 
     /**
      * §3.3 interleaving: a refresh of the guest is in flight when the sign-in

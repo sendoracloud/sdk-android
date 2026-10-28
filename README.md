@@ -21,7 +21,7 @@ Add the dependency in your module's `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.sendoracloud:sdk-android:4.32.0")
+    implementation("com.github.sendoracloud:sdk-android:4.33.0")
 }
 ```
 
@@ -108,6 +108,62 @@ minting (`SignedIn(cause = RESTORE)` then `GuestReleased(RESTORED)`). After
 `deleteAccount()` held guests survive but are never auto-restored. `forceNew = true`
 at the cap fails with `SendoraCloudAuthError.HeldGuestLimit`.
 
+### Signing out a guest, quarantined guests, an unreadable store (unreleased — ADR-033 rev 3)
+
+- **A guest signs out like an account.** `auth.signOut()` drops the guest's token from
+  this device (local clear + `/token/revoke`) and emits only `SignedOut(USER)`; the
+  guest's server account is left alone, and there is no way back in to it — the same
+  as Firebase and Supabase. **Offer a link (`signUp` / `link*`) before you let a guest
+  sign out.** `auth.signOut(discardGuest = true)` also erases the guest server-side.
+  A guest REPLACED by a sign-in is still held (`getHeldGuests()`). The plain
+  `signOut()` never throws.
+- **Quarantined guests — a guest's token is never thrown away on a server verdict.** Every
+  refresh sends the session's last access token as `accessTokenHint`, so the server can say
+  for certain that an account is gone (`deleted`). Only that verdict drops a guest. Any other
+  dead verdict (`reuse`, `revoked`, `expired`, `unknown`, or none) keeps the token in one of
+  three quarantine slots before the session clears: `GuestQuarantined(userId, endReason)` then
+  `SignedOut(SESSION_EXPIRED, endReason)`. A held guest refused that way is moved to
+  quarantine too (`GuestReleased(QUARANTINED)` then `GuestQuarantined`; `GuestReleased(DEAD)`
+  now means a confirmed `deleted` only). A full quarantine is never
+  overwritten: the current session is kept and retried later, and a held guest stays held
+  with `autoRestore = false`. If the SDK cannot tell who owns a token, it is treated as a
+  guest's and named `unknown:<16 hex>`. Use `getQuarantinedGuests()`,
+  `recoverQuarantinedGuest(id)` (fails `QUARANTINE_UNRECOVERABLE`, retryable, while the
+  server still refuses it) and `discardQuarantinedGuest(id)`. Quarantined guests are never
+  auto-restored.
+- **Sessions are bound to the API they came from.** The session and every held or
+  quarantined guest record the origin of `apiBaseUrl` (scheme + host). A build pointed at
+  another origin (a staging build over prod, an env switch) never sends those tokens: a
+  stored session is `WITHHELD` with `getWithheld().reason == "origin_mismatch"`
+  (`expectedOrigin` / `actualOrigin` say which), and slots of another origin are kept but
+  not listed or presented. `discardWithheld()` (and `signOut()` while withheld) **moves a
+  withheld guest into a held slot** (`autoRestore = false`, `GuestHeld` then `SignedOut(USER)`)
+  and never revokes it. With no
+  free held slot it fails `HELD_GUEST_LIMIT` and stays withheld. A withheld identified
+  account is still cleared and revoked.
+- **Slot verbs never touch the current session.** `restoreHeldGuest` / `discardHeldGuest` /
+  `claimHeldGuest` / `recoverQuarantinedGuest` / `discardQuarantinedGuest` named with the
+  current user's id fail `SLOT_IS_CURRENT` (kind `CONFIG`) and send nothing;
+  `getHeldGuests()` / `getQuarantinedGuests()` never list the current user.
+- **Unreadable storage is not "signed out".** A stored value the encrypted store
+  cannot decrypt leaves `status()` `UNKNOWN` with
+  `AuthStateChange.Initial.storageUnavailable == true`; nothing is written or deleted.
+  Session verbs wait up to 10 s, then fail `STORAGE_UNAVAILABLE` (kind `NETWORK`,
+  retryable). On an unlocked device a value that stayed unreadable for the whole 10 s is
+  given up for reading, but nothing is minted or signed in over it: every
+  session-installing verb re-reads it first and keeps failing `STORAGE_UNAVAILABLE` until
+  it reads again (then the stored session comes back), or until the app calls
+  `signOut()`, which authorises replacing it.
+- **A new guest is returned only once it is saved.** If `ensureSession()` /
+  `signInAnonymously()` mints a guest whose session cannot be written to disk, that
+  guest is dropped and the call fails `STORAGE_UNAVAILABLE` (retryable). The retry
+  presents the same mint key and gets the same guest back.
+- **A held or quarantined guest whose new token is not saved yet** is not presented to
+  the server again: restoring or recovering it fails `STORAGE_UNAVAILABLE` until that
+  token is on disk.
+  `signOut()` while the store is unreadable changes nothing and runs once the store can
+  be read. The store is re-read on device unlock, on foreground and on the next verb.
+
 ### `expectedProjectId` — the opt-in project guard
 
 ```kotlin
@@ -139,6 +195,45 @@ when (auth.status()) {
 
 `SendoraCloud.reset()` is unchanged on Android: it forgets the analytics identity and
 does not sign the auth session out (use `auth.signOut()`).
+
+### Guest backup to Google Block Store (unreleased)
+
+A guest has no credential: its refresh token is the account. Android never carries the
+encrypted store to a new phone (its Keystore key is not backed up), so the SDK also backs
+up **guests** to [Google Block Store](https://developer.android.com/identity/block-store)
+(`com.google.android.gms:play-services-auth-blockstore:16.4.0`, a new dependency):
+
+- What is stored: the current guest's refresh token, last access token, user id and API
+  origin, plus the held and quarantined guests. Each copy is written after a session is
+  confirmed on this device and again after every token rotation, with
+  `shouldBackupToCloud = true`. An identified account is never backed up.
+- When it is read: on a fresh install, a new phone or after cleared app data, the first
+  `ensureSession()` / sign-in reads it before minting. A guest found there is restored
+  (its token is refreshed first). A token that was copied to two phones gets `reuse` on
+  one of them and is quarantined there, never destroyed.
+- When it is removed: an explicit `signOut()`, a guest discard, `deleteAccount()`.
+- It is best effort and never blocks auth. Without Google Play services there is simply no
+  backup. Opt out with `SendoraCloudConfig(apiKey = apiKey, guestCloudBackup = false)`, and
+  mention the backup in your privacy policy.
+
+### Storage the device cannot decrypt is kept, never deleted (unreleased)
+
+The encrypted store now uses its own Keystore alias (`_sendora_sdk_master_key_`) instead of
+the androidx default your app may also use, in a new file `sendora_sdk_secure_v2`. The
+4.x file is copied into it once and then left untouched. A store this device cannot
+decrypt is **moved aside** (`shared_prefs/sendora_sdk_secure*.unreadable-<timestamp>.xml`),
+not deleted. The SDK starts a new store, retries the copy on every launch, and moves the
+guests of one that opens into this device's slots. Delete the copies only when you are
+sure, with `SendoraCloud.deleteUnreadableSecureStorage()`. A store that fails to open for
+another reason (a busy Keystore) leaves `status()` at `UNKNOWN` and is retried; nothing is
+written or deleted meanwhile.
+
+### Initialise once, in the main process
+
+`SendoraCloud.init()` takes effect once per process: a second call is ignored. It runs only
+in the app's main process; in a `:remote` or other secondary process it does nothing.
+Shared preferences are not safe across processes, and a second auth instance over the same
+file could roll a guest's token back to one already spent.
 
 ## Deep links (SDK-side mint + warm + deferred + revoke + stats)
 
@@ -260,6 +355,48 @@ val created = SendoraCloud.support.createTicket(subject = "Purchase not restored
 
 Refusals throw `SendoraSupportException` (`code` — e.g. `PROJECT_MISMATCH`, `NOT_SIGNED_IN` — and `status`).
 
+**Filters, paging and one-ticket views (Unreleased).**
+
+```kotlin
+// Only what is still being worked on (open / pending)
+val active = SendoraCloud.support.listMyTickets("your-widget-id", activeOnly = true)
+// Finished tickets, or the newest 10 (listMyTickets returns the FIRST page)
+val finished = SendoraCloud.support.listMyTickets("your-widget-id", statuses = listOf("resolved", "closed"))
+val recent = SendoraCloud.support.listMyTickets("your-widget-id", limit = 10)
+
+// Every ticket, 20 at a time: pass each page's nextCursor back until it is null
+var cursor: String? = null
+do {
+    val page = SendoraCloud.support.listMyTicketsPage("your-widget-id", cursor = cursor, limit = 20)
+    println(page.tickets.map { it.subject })
+    cursor = page.nextCursor
+} while (cursor != null)
+
+// The hosted screen: open one ticket directly, finished tickets read-only
+SendoraCloud.support.presentTicketHistory(
+    activity,
+    widgetId = "your-widget-id",
+    ticketId = "8b0e6c1a-2f3d-4e5f-9a7b-1c2d3e4f5a6b",
+    readOnlyFinished = true,
+)
+
+// One active ticket at a time: open the existing one instead
+try {
+    SendoraCloud.support.createTicket(subject = "Purchase not restored", body = "Bought the hint pack")
+} catch (e: SendoraSupportException) {
+    val id = e.activeTicketId
+    if (e.code == "ACTIVE_TICKET_EXISTS" && id != null) {
+        SendoraCloud.support.presentTicketHistory(activity, widgetId = "your-widget-id", ticketId = id)
+    }
+}
+```
+
+`statuses` takes `open`, `pending`, `resolved`, `closed`; `limit` is the page size, 1–50 (default 50); `statuses` and
+`activeOnly` don't go together; `cursor` is a page's `nextCursor`, as given (keep the same filters across a walk). A
+bad option throws code `INVALID_ARGUMENT` and nothing is sent. On the hosted screen `limit` is the page size of its
+list, which shows "Load more" for the rest; there the same options are lenient (an invalid one is left out, so the
+screen always opens); `ticketId` must be a ticket UUID.
+
 ## Consent records + feature flags (4.29.0)
 
 ```kotlin
@@ -284,7 +421,7 @@ All four are `suspend`. A refusal throws `SendoraCloudApiException` (`status`, `
 - **Bundle-id gate.** `links.create()` forwards `appContext.packageName` automatically; backend rejects a leaked public key + wrong package as `LinkError(code = BUNDLE_MISMATCH, statusCode = 422)`.
 - **Encrypted storage.** `userId` + `deviceId` live in `EncryptedSharedPreferences` (AES256-GCM, master key in AndroidKeyStore). Event queue persisted to disk has `userId` + `traits` stripped.
 - **Backup exclusion.** Ships `sendora_data_extraction_rules.xml` (Android 12+) and `sendora_backup_rules.xml` (Android 11 and lower) — opt into both in your manifest to exclude the SDK's prefs from Auto Backup (see below).
-- **Restored-backup recovery.** The encrypted store is sealed by an Android Keystore key that is never backed up, so a restored copy cannot be opened. Since 4.29.0 the SDK deletes it and starts the device as a fresh guest; earlier versions refused every sign-in on that device.
+- **Restored-backup recovery.** The encrypted store is sealed by an Android Keystore key that is never backed up, so a restored copy cannot be opened. 4.29.0 deleted it; since s58.415 (unreleased) the SDK moves it aside, starts a fresh store and retries the copy on later launches (see above). Guests reach a new phone through Google Block Store instead.
 - **Input validation.** Event names must match `[A-Za-z0-9._:-]{1,128}`; properties cap at 32 KB, depth 5; `__proto__`/`constructor`/`prototype` keys are blocked.
 - **Consent gating.** Events buffer in-memory until `consent.grant()`.
 - **Exponential backoff + circuit breaker.** `ApiClient` backs off to 60 s after repeated failures and drops after 10 — no retry storms against your API.
@@ -309,7 +446,13 @@ If your app already has its own rules files, add these lines to them instead —
 ```xml
 <exclude domain="sharedpref" path="sendora_sdk.xml" />
 <exclude domain="sharedpref" path="sendora_sdk_secure.xml" />
+<exclude domain="sharedpref" path="sendora_sdk_secure_v2.xml" />
+<exclude domain="sharedpref" path="sendora_sdk_auth_marker.xml" />
 ```
+
+`sendora_sdk_secure_v2.xml` is new (unreleased): add it if you copied the earlier lines. Set-aside
+copies (`sendora_sdk_secure*.unreadable-*.xml`) cannot be listed by name; a restored one cannot be
+decrypted on the new device and is simply retried and kept.
 
 ## License
 

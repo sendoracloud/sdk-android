@@ -1,7 +1,9 @@
 package com.sendoracloud.sdk
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -142,7 +144,24 @@ object SendoraCloud {
      * Existing callers passing a value continue to work unchanged.
      */
     fun init(context: Context, apiKey: String, projectId: String? = null, options: SendoraCloudConfig? = null) {
+        // ⚠ (s58.415, zero guest-loss L4) IDEMPOTENT. A second init() built a second auth machine over the SAME
+        // SharedPreferences file: two writers, each committing its whole in-memory map — the stale one rolls the file
+        // back to a spent refresh token, then presents it (`reuse`). Restart the process to change the configuration.
+        // ⚠ (s58.415, L4) MAIN PROCESS ONLY. SharedPreferences are not multi-process safe: an init() from a `:remote` /
+        // `:service` process (Application.onCreate runs in every process) opened the same encrypted file and every write
+        // there rolled the main process's rotated session back. In any other process the SDK stays unconfigured.
         val appContext = context.applicationContext
+        when (InitGuard.decide(isConfigured || auth != null, appContext.applicationInfo?.processName ?: appContext.packageName, currentProcessName())) {
+            InitGuard.Decision.ALREADY_CONFIGURED -> {
+                SendoraCloudLogger.error("SendoraCloud.init() was already called in this process — the second call is ignored")
+                return
+            }
+            InitGuard.Decision.NOT_MAIN_PROCESS -> {
+                SendoraCloudLogger.error("SendoraCloud.init() called outside the app's main process — ignored (the SDK runs in the main process only)")
+                return
+            }
+            InitGuard.Decision.INIT -> Unit
+        }
         this.appContext = appContext
         val cfg = options ?: SendoraCloudConfig(apiKey = apiKey, projectId = projectId)
         val finalConfig = cfg.copy(
@@ -243,11 +262,30 @@ object SendoraCloud {
                 projectId = finalConfig.projectId,
                 expectedProjectId = finalConfig.expectedProjectId,
                 autoRestoreHeldGuest = finalConfig.autoRestoreHeldGuest,
+                // (s58.415, G3) stamped on the session + every slot; a token of another origin is never sent here.
+                origin = apiOrigin(finalConfig.apiBaseUrl),
             ),
             // ADR-033 2c: a withheld session quarantines analytics attribution IN
             // MEMORY only — the persisted `user_id` is untouched (zero writes).
             onIdentityWithheld = { currentUserId = null },
+            // ADR-033 rev 3 step-2 T2: a slot read that keeps failing for the whole STORAGE_UNAVAILABLE window while the
+            // user is unlocked is permanent (a deterministic decrypt failure) — the SDK then proceeds as if absent.
+            deviceUnlocked = {
+                runCatching { appContext.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked }.getOrNull() ?: true
+            },
+            // (s58.415, D3) Google Block Store — the guest survives a reinstall and moves to a new phone. Best effort.
+            backup = if (finalConfig.guestCloudBackup) runCatching { BlockStoreGuestBackup(appContext) }.getOrNull() else null,
         )
+        // ADR-033 rev 3, INV-17: a session the encrypted store could not read at launch (a value it cannot decrypt
+        // right now) is held as UNKNOWN{storageUnavailable} — never read as "signed out", never minted over. Re-read
+        // it on the platform signal (the user unlocked the device) and on every foreground (below).
+        runCatching {
+            appContext.registerReceiver(object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    scope.launch { auth?.recoverStorage() }
+                }
+            }, IntentFilter(Intent.ACTION_USER_UNLOCKED))
+        }.onFailure { SendoraCloudLogger.error("Could not watch ACTION_USER_UNLOCKED", it) }
 
         liveActivities = SendoraCloudLiveActivities(
             client = client,
@@ -314,6 +352,8 @@ object SendoraCloud {
                         ))
                     }
                     if (finalConfig.autoTrackEngagement) engResume()
+                    // rev 3, INV-17: the app is in front, so the device is unlocked — re-read an unreadable store.
+                    scope.launch { auth?.recoverStorage() }
                     // Returning to foreground is when the network is most likely
                     // back — drain any events banked while backgrounded/offline
                     // (4.24.0, parity with RN 1.39.0 + iOS). Timer/threshold flushes
@@ -546,7 +586,22 @@ object SendoraCloud {
         storage?.sessionId = UUID.randomUUID().toString()
     }
 
+    /**
+     * (s58.415, zero guest-loss L1 — additive) Delete the encrypted-store copies the SDK set ASIDE because this device
+     * could not decrypt them (`shared_prefs/sendora_sdk_secure*.unreadable-<ts>.xml`). The SDK never deletes them itself:
+     * it retries opening each one on every launch and moves the guests of one that opens into this device's slots. Call
+     * this only when you are sure they are unrecoverable (a support action); their guests are gone with them. Returns the
+     * number of files removed; `0` before `init`.
+     */
+    fun deleteUnreadableSecureStorage(): Int = storage?.deleteUnreadableSecureStores() ?: 0
+
     // --- Private ---
+
+    /** (s58.415, L4) The running process's name: `Application.getProcessName()` (API 28+) or `/proc/self/cmdline`; `null` if unknown. */
+    private fun currentProcessName(): String? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 28) android.app.Application.getProcessName()
+        else java.io.File("/proc/self/cmdline").readText().trim { it <= ' ' || it == '\u0000' }
+    }.getOrNull()
 
     private fun parseDeepLink(uri: Uri): SendoraCloudLinkData? {
         val cfg = config ?: return null

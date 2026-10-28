@@ -16,9 +16,11 @@
   So if these prefs DO ride a cloud backup to a new device, the restored blob is
   UNDECRYPTABLE — never a leaked credential. ⚠ Until 4.29.0 it was also not "just a lost
   session": EncryptedSharedPreferences threw AEADBadTagException on every launch, so the SDK
-  refused every sign-in on that device and minted a new device id per launch. Since 4.29.0
-  `Storage.kt` deletes the unreadable file and recreates it once (the device starts as a fresh
-  guest). Excluding the files is still recommended: it avoids that recovery and stops the old
+  refused every sign-in on that device and minted a new device id per launch. 4.29.0 deleted the
+  unreadable file; since s58.415 `SecureStoreOpener.kt` moves it aside (never deleted, retried on
+  later launches) and starts a new store. The live store is `sendora_sdk_secure_v2` (its own
+  Keystore alias) since s58.415 — exclude it too. Guests reach a new device through Google Block
+  Store, not Auto Backup. Excluding the files is still recommended: it avoids that recovery and stops the old
   device's event queue and first-launch marker from being restored.
 
   ⚠ Sendora's own storage fails CLOSED: if `EncryptedSharedPreferences` cannot
@@ -42,4 +44,6 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="sendora_sdk.xml" />
     <exclude domain="sharedpref" path="sendora_sdk_secure.xml" />
+    <exclude domain="sharedpref" path="sendora_sdk_secure_v2.xml" />
+    <exclude domain="sharedpref" path="sendora_sdk_auth_marker.xml" />
 </full-backup-content>

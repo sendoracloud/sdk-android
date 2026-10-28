@@ -186,12 +186,17 @@ class AuthMachineBehaviourTest {
 
     @Test
     fun `hydrate drops a held slot that duplicates the current user`() {
+        // ⚠ Converted (s58.415, zero guest-loss G5): the dedupe used to match by userId ALONE — a held slot of the current
+        // user carrying ANOTHER token (a different handle) was deleted. It now drops ONLY the same token; the other slot
+        // is kept (hidden from the list, refused by the verbs with SLOT_IS_CURRENT).
         val store = RecordingStore()
+        store.seedHeld(1, heldSlotJson(uA.id, "rA", heldAt = 4))
         store.seedHeld(2, heldSlotJson(uA.id, "rOld", heldAt = 5))
         store.seedHeld(3, heldSlotJson("other", "rO", heldAt = 6))
         val rig = rigWith(uA, "rA", store = store)
         assertEquals("current wins", listOf("other"), rig.auth.heldGuests().map { it.userId })
-        assertNull(store.secure[AuthKeys.HELD_SLOT_KEYS[2]])
+        assertNull("the SAME token twice → dropped", store.secure[AuthKeys.HELD_SLOT_KEYS[1]])
+        assertNotNull("same user, another token → KEPT", store.secure[AuthKeys.HELD_SLOT_KEYS[2]])
         assertEquals("silently — a dedupe is not a release the app made", emptyList<String>(), rig.eventNames)
     }
 

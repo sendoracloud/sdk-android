@@ -118,8 +118,10 @@ class SendoraCloudPush internal constructor(
      * a notification tap.
      */
     fun trackOpen(sendId: String, clickAction: String? = null) {
-        val body = mutableMapOf<String, Any?>("sendId" to sendId)
-        if (clickAction != null) body["clickAction"] = clickAction
+        // s58.415: the backend's wire names (`trackPushOpenSchema`: pushSendId / action) — `sendId` / `clickAction` 422'd
+        // every open (iOS was already mapped).
+        val body = mutableMapOf<String, Any?>("pushSendId" to sendId)
+        if (clickAction != null) body["action"] = clickAction
         scope.launch {
             try {
                 client.post("/push/track-open", body)

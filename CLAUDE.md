@@ -43,7 +43,340 @@ without ever failing a build. It caught exactly this on the 4.18.0 bump.
 
 
 
-## 4.32.0 (s58.405-k) — built, not published — keep a held guest's support tickets on discard
+## Unreleased — token durability, ADR-033 rev 3 §3.8 (s58.415) — version 4.33.0, NOT yet published
+
+Lockstep with the RN reference (`d4009948`, RN CLAUDE.md same heading). Audit: `docs/audit/AUDIT-s58.415-sdk-auth-tokens.md`
++ `docs/audit/sdk-auth-s58.415/android.md` (HIGH-1/2, MED-9); spec + FS1–FS6: `docs/audit/sdk-auth-s58.415/faulty-storage-scenarios.md`.
+
+- **Storage seam (`AuthStore`)** gained `secureRead` / `secureReadLong` (CHECKED: a value that exists but cannot be read
+  — `SecurityException("Could not decrypt value")`, a busy Keystore — throws `StorageReadException`; NEVER deletes) and
+  `secureCommit(entries)` / `plainCommit` (ONE editor, `commit()`, returns whether it landed). Every auth record write
+  (the five slot keys, a held slot, a quarantine slot, clears, the marker) goes through them; `apply()` is no longer on
+  the session path. ⚠ The audit's MED-9 sketch (catch → delete key) was NOT applied — it turns the crash into token
+  loss. The 4.29.0 whole-file recovery stays open-time only (`SecureStoreRecoveryTest` pins that a per-value failure
+  never reaches it). The unchecked readers (`secureGet`, `cachedUserId`, `deviceId`) no longer crash `init` on a
+  decrypt failure and never overwrite (`deviceId` serves an ephemeral id).
+- **INV-16 marker** `auth_refresh_inflight` (plain, `{v:1,sid,startedAt}`, no token) committed BEFORE every current-session
+  `/token/refresh` (a marker that does not land ABORTS the refresh), removed only after the rotated pair's commit
+  returned true. A false commit = PENDING COMMIT (session keeps working, `RetryPendingCommit` re-writes it on the next
+  tick and before any identity verb — never a re-rotation). Hydrate with the marker schedules an immediate refresh.
+- **Grace retries** — `null` from the transport (ApiClient's `withTimeoutOrNull(10_000)` discarding a late answer, a
+  dropped connection, an unreadable 2xx) is OUTCOME UNKNOWN: marker kept, SAME token retried at 2/5/15/35 s from the
+  first attempt (deadline 50 s; transient 429/5xx too, the server's wait wins). Constructor seams `sleep` / `schedule`
+  (production: `delay` / `scope.launch`); the suites run them on a fake clock (`FakeScheduler`).
+- **INV-17** — any slot key whose read errors → `status()` UNKNOWN, `Initial.storageUnavailable` (a BODY property —
+  the 4.26.0 data-class constructor / `copy` are unchanged), nothing written or removed, no cron; session verbs re-read
+  every 1 s and fail `STORAGE_UNAVAILABLE` (`Unknown`, kind NETWORK, retryable) after 10 s. Re-read on
+  `ACTION_USER_UNLOCKED` (receiver registered in `SendoraCloud.init`) and on foreground (`ProcessLifecycleOwner`
+  onStart) via `recoverStorage()` — ⚠ that wiring needs a Context, not JVM-tested. Unreadable / unparseable held and
+  quarantine slots are RESERVED (`HeldSlot.unreadable`; count toward T, never free, never released).
+- **Quarantine (decision D)** — `reuse` on the CURRENT guest writes `auth_quarantine_<0..2>` and CONFIRMS it, then clears:
+  `GuestQuarantined(userId, "reuse")` → `SignedOut(SESSION_EXPIRED, endReason = "reuse")`. Not in T, never auto-restored,
+  never refreshed in the background; oldest overwritten, reserved never. A write that does not confirm clears NOTHING.
+  `getQuarantinedGuests()`, `recoverQuarantinedGuest(id)` (OK → restore; dead → released + `held_guest_gone`; reuse → kept
+  + `QUARANTINE_UNRECOVERABLE`, kind SERVER, retryable), `discardQuarantinedGuest(id)`; `resetSession(includeHeldGuests)`
+  releases them. Identified + `reuse` still clears (FS6 boundary).
+- ~~**Guest `signOut()` (decision J.1)** HOLDS the guest~~ — **replaced by decision C (step-2, below)**: a guest's plain
+  `signOut()` drops its token like an account's. Kept: the overload `signOut(discardGuest: Boolean)` (`POST
+  /guest/discard`, then clear; a refused discard clears + revokes, then throws). The 4.26.0 `signOut()` keeps its JVM
+  signature (`Any` return, unchanged).
+- **Release by occupant (N4)** — `AuthTx.Release` / `QuarantineRelease` name the `userId`; another occupant → dropped.
+
+**Decided differently from RN (and why).** (1) No plaintext fallback: the secure tier stays fail-closed, so a failed
+secure write is a pending commit + marker, never a plaintext copy. (2) A hold that does not CONFIRM aborts: a sign-in
+that must hold the current guest fails `STORAGE_UNAVAILABLE` (new `CommitOutcome.StorageFailed`, the minted session
+revoked) — RN adopted the same in step-2 (T4). ~~(3) `signOut()` while unreadable throws~~ / ~~(4) the sign-out hold's
+quarantine fallback~~ — superseded by step-2 T9 / decision C. (5) ~~`ApiClient` untouched~~ — refresh is exempt from the
+breaker (below) and, since step-2, has its own back-off (M7).
+
+**Guards.** `FaultyStorageTest` — every FS PLAIN (FS1 ×3 + control, FS2 ×3 + control: the `apply()` fault is gone, the
+corrected spec is a death AFTER the server rotated → inside the grace recovered / past it quarantined; FS3 ×2 + control,
+FS4 ×2 + control, FS5 ×2 + 2 controls (timeout variant ~11 s real), FS6 + boundary + control).
+`AuthMachineConformanceTest` — 45/45 rows (9 rev-3 drivers + the N4 occupant check: a quarantine discard racing a
+`reuse` overwrite, and the held Release through the commit funnel), vocabularies = the fixture's new fields.
+`SecureStoreRecoveryTest` +2 (per-value decrypt failure; `secureCommit` reports a failed commit). Pins converted (in-file
+notes): conformance `sign_out.local_first`, `refresh_ok.unrouted_drop`, `refresh_dead.current` (reuse) drive an
+IDENTIFIED account; `refresh_transient.backoff` / `refresh_ok.current_mismatch_withhold` allow the marker write.
+198 JVM tests (8 live skipped), `:compileReleaseKotlin` + `:publishToMavenLocal` green.
+Mutations (`scratchpad/android-durability-mut.py`, backups `android-dur-bak__*`, restored + `cmp` after each; a timeout
+counts RED, a non-compiling mutant INVALID), red / 198: D1 no marker before refresh 8 · D2 marker removed before the
+write confirmed 4 · D3 re-rotate to repair a failed write 2 · D4 `apply()` instead of `commit()` for the session record 5
+· D5 decrypt failure read as absent 3 · D6 decrypt failure deleted (MED-9 sketch) 4 · D7 `reuse` on a guest clears (no
+quarantine) 4 · D8 quarantined guest auto-restored 1 · D9a held release without occupant check 1 · D9b quarantine release
+without occupant check 1 · D10 guest signOut revokes the held token 1 · D11 guest hold `autoRestore = true` 1 · D12 no
+grace retry 3 · D13 timed-out refresh treated as a failure (marker dropped, no retry) 3 · D14 unreadable held slot read
+as free 2 · D15 mint skips the STORAGE_UNAVAILABLE wait 3 · D16 quarantine counted in T 1 (GREEN on the first run — the
+not-in-T check minted from SIGNED_OUT, which never consults T; strengthened to a `forceNew` over a guest) · D17 hydrate
+ignores the marker 5. **18 / 18 red.**
+
+- **Refresh exempt from the breaker (coordinator follow-up):** `ApiClient.post` skips the local breaker gate for
+  `/auth-service/token/refresh` (§3.8: an unrelated `/events` 5xx held the client and could skip a grace retry → `reuse`;
+  iOS already exempts it). Its answers still feed the breaker. Guard `ApiClientRetryTest` "a token refresh is exempt from
+  the breaker"; mutation (gate restored for refresh) → 1 red.
+
+### Step-2 review fixes (s58.415, lockstep RN `cebf4bf4`) — version 4.33.0, NOT yet published
+
+Fix list + operator decision C: `docs/audit/sdk-auth-s58.415/TRIAGE-step2.md`; Android findings:
+`review-internal-android.md` (H1, H2, M1–M7), `review-internal-parity.md` (F10, F13, F14), Gemini (MED-8/9, LOW-2, LOW-4).
+
+- **Decision C (replaces J.1).** A guest's plain `signOut()` drops its token like an account's: local clear +
+  fire-and-forget `/token/revoke`, ONLY `SignedOut(USER)`, never held (`resetSession` the same — parity F15 is moot).
+  `AuthTx.Clear.holdGuest`, the hold-on-sign-out and its quarantine fallback are GONE. `signOut(discardGuest = true)` is
+  unchanged. **The plain `signOut()` never throws** (M6: J.1's `STORAGE_UNAVAILABLE` / `HELD_GUEST_LIMIT` crashed 4.32
+  call sites; and J.1 bricked `ensureSession()` after the 5th guest sign-out) — its own catch-all logs and returns.
+- **T1** a refresh attempt that is not itself a scheduled grace retry starts a NEW grace schedule (`refreshAccessToken(…,
+  graceAttempt)`); H2's "first failure > 35 s old ⇒ no retry ⇒ `reuse`" is closed.
+- **T2 / M2** an EncryptedSharedPreferences per-value decrypt failure is DETERMINISTIC (in-memory keyset, no Keystore call
+  per value). A slot key whose read fails for the whole 10 s window while the user is unlocked (`deviceUnlocked` seam =
+  `UserManager.isUserUnlocked`, wired in `SendoraCloud.init`) is given up: `permanentlyUnreadable`, hydrate reads it as
+  absent, nothing is deleted (`clearSlotKeys` / `ClearStaleBlob` skip it; only a new value — `writeSlot` — replaces it). A
+  permanently unreadable frozen refresh key does not make a coherent `auth_session` a "leftover" (it is the session). A
+  locked device keeps the old hold → `STORAGE_UNAVAILABLE`. ⚠ The bytes stay, so each cold start re-detects them (one 10 s
+  wait on the first verb) until a new session is written.
+- **T4 / H1** the hold was already confirmed before the install; now `StorageFailed` / `CasDropped` / `ProjectMismatch`
+  NEVER revoke on `InstallReason.RESTORE` (`revokeUnlessRestoring`) — a held or quarantined guest being restored keeps its
+  rotated token in its slot. An unconfirmed hold is also removed from the prefs mirror.
+- **T5 / M5** `commitIdentity`: before a hold, a guest whose refresh outcome is unknown (`graceRetry.sent` = its token)
+  gets ONE refresh (`graceAttempt = true`), so the held slot carries the live successor.
+- **T6** `reuse` with no readable quarantine slot (or an unconfirmed quarantine write, or no derivable userId) KEEPS the
+  session and backs off 30 s; a failed quarantine write rolls memory + the prefs mirror back to the previous occupant (F12).
+- **T7** restore / recover release their slot only when the install landed (`!pendingCommit`); else the slot is kept and
+  hydrate's INV-9 dedupe drops it later.
+- **T8 / M4** `RotateHeld` / `QuarantineTokens` / a `Rotate` routed to a held slot return `SlotWrite.{OK, PENDING, CAS}`:
+  PENDING = in memory, re-written by `RetryPendingCommit` (tick + every identity verb), never re-rotated; a held restore
+  stops `RestoreFailed` (retryable), a quarantine recovery `STORAGE_UNAVAILABLE`.
+- **T9** `signOut()` while `storageUnavailable` (after one re-read) deletes nothing and returns; `deferredSignOut` runs it
+  (scheduled, never inline — `recoverStorage` can run under `mutex`) on recovery or permanent acceptance, with no
+  `SignedIn` for the recovered session first. ⚠ Android choice: `signOut(discardGuest = true)` while unreadable THROWS
+  `STORAGE_UNAVAILABLE` (an erasure is never deferred silently; RN defers it as a plain sign-out).
+- **T10 / F14** guest-ness in UNKNOWN = the limbo user, else the access token's `is_anonymous` (`limboIsGuest`); the
+  quarantine record takes userId / sid / project from the claims when there is no user.
+- **T12** a pending commit blocks the next rotation (re-written first; still unconfirmed → no `/token/refresh`).
+- **T14** `AuthTx.Release(heldAt)` / `QuarantineRelease(quarantinedAt)` — the occupant is userId AND timestamp.
+- **T16** (M1) every public verb runs `withContext(io)` (constructor seam `io`, production `Dispatchers.IO`) — the guards,
+  `awaitSettledIfUnknown`, the passkey install — so the synchronous `commit()` writes never run on Main; the refresh marker
+  moved to its OWN plain file `sendora_sdk_auth_marker` (`Storage.markerPrefs`, ADR-023-additive; excluded in both
+  backup-rule files + README) so a marker write no longer rewrites the ≤1000-event queue. ⚠ NOT moved: the constructor's
+  hydrate (status() is synchronous by contract; its writes are one-shot repairs — write-forward, leftover / stale-blob
+  drop, a stale marker clear). (M3) passkey sign-in: `storageGate = awaitSettledIfUnknown` before the system sheet, and
+  the install refuses (and revokes the minted session) over an unreadable store; a typed install refusal is returned,
+  not thrown. (LOW-2 / F13) recover AND held restore fall back to the token's claims when the answer has no `user`.
+- **T17 / F10** `HeldGuestGone.code` = `HELD_GUEST_GONE` (was lowercase).
+- **M7** the refresh keeps its own back-off now that it is exempt from the breaker: 1, 2, 4 … 30 s (never shorter than the
+  server's wait) after a transient failure / lost answer; an app-triggered refresh inside it sends nothing. The scheduled
+  grace retries (and the T5 settle) are exempt.
+- Not applicable: T3 / T11 / T13 (RN; `ApiClient.withTimeoutOrNull(10_000)` already bounds the whole exchange incl. the
+  body), T15 (iOS). Deferred list in the triage (ADR-036 discard, multi-process H3, …) untouched.
+
+**Guards.** `DurabilityReviewTest` (21, mirrors RN `durability-review.test.ts` + the Android-only findings). Conformance:
+`sign_out.local_first` drives a guest AND an account (only `signed_out`, revoke, no `/guest/discard`, held slots kept),
+`sign_out.guest_holds` removed, new `sign_out.deferred_unreadable` driver, `refresh_ok.unrouted_drop` a guest again,
+`hydrate.read_error` = locked hold + unlocked permanent, unspecified pairs 9 → 8. Converted (in-file notes):
+`FaultyStorageTest` FS3 (no in-process recovery; locked ×2 + unlocked-permanent), `SecureStoreRecoveryTest` per-value
+decrypt test (deterministic), `AuthErrorCoercionTest` CancellationException-first count 2 → 3 (the `signOut()`
+catch-all). Harness: `Rig.unlocked` / `FsRig.unlocked`, `Rig(io)`, `RecordingStore.commitThreads`.
+221 JVM tests (8 live skipped); `:compileReleaseKotlin` + `:publishToMavenLocal` green; `javap -public` of every class
+vs `HEAD`: public methods + data-class constructors unchanged (only `internal` constructors / synthetics differ).
+**Mutations** (`scratchpad/android-review-mut.py`, backups `android-rev-bak__*`, restore in `finally` + `cmp`, timeout =
+red), red / 221: C1 guest signOut not revoked 2 · M6 signOut catch-all narrowed 2 · T1 schedule per token 1 · T2a no
+permanent exit 5 · T2b unlock state ignored 5 · T2c auth_session dropped as leftover 1 · T2d clear removes unreadable
+bytes 1 · T4a restore revokes the restored guest 1 · T4b unconfirmed hold left in the mirror 2 · T5 no settle 1 · T6a
+clear without a handle 1 · T6b no back-off on keep 1 · T7a/b release before durable 1/1 · T8a pending rotation treated
+as landed 1 · T8b pending never re-written 1 · T8c quarantine pending installs 1 · T9a not deferred 2 · T9b deferred
+never run 1 · T9c SignedIn before the deferred sign-out 1 · T10a/b guest-ness from the user only 1/1 · T12 1 · T14a/b
+1/1 · T16a guardedValue on caller thread 1 · T16b marker in the queue file 1 · T16c/d passkey gate 1/1 · T16e/f no
+claims fallback 1/1 · T17 1 · M7a no back-off 2 · M7b grace retries blocked 2. **34 / 34 red.**
+
+### Zero guest-loss batch (s58.415) — version 4.33.0, NOT yet published
+
+Spec: `docs/audit/sdk-auth-s58.415/SPEC-guest-loss-sdk.md` (G1–G8 + the Android items); findings
+`guest-loss/audit-android.md`, triage `TRIAGE-guest-loss.md` (operator decision D3 = Block Store in this batch). Shared rows
+replayed: `refresh_dead.current_guest_quarantine`, `refresh_dead.current`, `refresh_dead.held_slot`,
+`recover_quarantined.as_restore`, `withheld.discard`, `hydrate.project_mismatch` (+ `reset.keeps_held`).
+
+- **G1** a guest's token is dropped ONLY on `endReason == "deleted"`. Current session: any other dead verdict (or none) →
+  `AuthTx.Quarantine(sent, endReason)` into a FREE slot (confirmed) → `GuestQuarantined(userId, endReason ?: "unknown")` →
+  `SignedOut(SESSION_EXPIRED, endReason)`; no free slot / unconfirmed → kept + 30 s back-off. A full quarantine is never
+  overwritten (`freeQuarantineIndex()`, was "oldest readable"). Owner undeterminable (`currentOwnerIdentified()` false
+  unless the user or a READABLE `is_anonymous:false` claim says identified) → guest; occupant `unknown:<16 hex sha256>`
+  (`internal/AuthRecords.kt unknownOccupant`). Held slot: `AuthTx.QuarantineHeld` (move to a free quarantine slot,
+  confirmed, then `Release(DEAD)` by occupant; none free → keep with `autoRestore = false`); both → `RestoreFailed`.
+  `AuthMachineSets.RELEASE_HELD_ON_END_REASONS = {"deleted"}`.
+- **G2** `refreshBody()` adds `accessTokenHint` (≤ 8192, `ACCESS_TOKEN_HINT_MAX`) on all three refresh call sites;
+  `HeldGuest` / `QuarantinedGuest` gained optional `accessToken` + `origin` (additive JSON keys), written at hold /
+  quarantine / withheld-move and on every slot rotation (`RotateHeld.newAccess`, `QuarantineTokens.newAccess`).
+  `check-sdk-request-bodies`: the three Android refresh bodies read `{refreshToken, accessTokenHint}`. The literal
+  `data["tokens"]` read stays INSIDE `refreshAccessToken` (pinned by `sdk-contract-golden.test.ts` — the non-cancellable
+  wrapper is `withContext(NonCancellable) { … }` around the body, not a helper; 30/30 green).
+- **G3** `AuthMachineConfig.origin` = `apiOrigin(apiBaseUrl)` (scheme + host[:non-default port], lower case; lockstep RN
+  `apiOrigin`). `auth_session` gains `origin`; hydrate with a record origin ≠ configured → `AuthSlot.Withheld(…, origin)`,
+  `WithheldInfo.reason = "origin_mismatch"` (+ `expectedOrigin` / `actualOrigin` — BODY properties, so the 4.26
+  constructor / `copy` / `equals` are unchanged), zero writes, no network, no cron. Slots of another origin: not listed,
+  never presented (restore / claim / discard / recover / auto-restore / `deleteAccount(alsoDiscard)`), never released
+  (reset), counted (occupy a slot). Absent origin (older record) = matching.
+- **G4** `discardWithheld()` / `signOut()` / `resetSession()` while withheld: an ANONYMOUS session → held slot
+  (`autoRestore = false`, its project, its origin; confirmed) then a clear with NO revoke; no free slot →
+  `HELD_GUEST_LIMIT`, stays withheld; unconfirmed hold → `STORAGE_UNAVAILABLE`, rolled back. Identified → clear + revoke.
+  Emits only `signed_out{user}` (the row's emits).
+- **G5** dedupe (hydrate + every CONFIRMED install except RESTORE, which releases its own slot with an event; incl. the
+  pending-commit retry landing) drops a held / quarantine slot ONLY when its refresh token IS the current one
+  (`dropSlotsDuplicatingCurrent`). Lists exclude the current user; slot verbs naming it → `SLOT_IS_CURRENT` (kind CONFIG,
+  in `classify`), nothing sent.
+- **G6 / R5** mint key via `plainCommit`; unconfirmed → rolled back in memory + `STORAGE_UNAVAILABLE`, `/anonymous` never
+  sent. Cleared only when the minted session is durable, else by the pending-commit retry (`mintKeyClearPending`), or with
+  a clear.
+- **G7** a leftover `auth_session` (token ≠ frozen key) is never installed; a GUEST's (or undeterminable) one that is not
+  an older generation of the frozen session's own user (only when a frozen refresh exists) goes to a free quarantine slot
+  first, then the record is dropped; no slot → its bytes are kept, also through `ClearStaleBlob(keepSession)`. Identified
+  leftovers are dropped as before. ⚠ A later install's `writeSlot` still overwrites a kept record (edge of an edge: full
+  quarantine + a downgrade leftover). Installs already confirm durability (`commit()` result → pending commit).
+- **G8** structurally already true (`identityAttempt` takes `refreshMutex` at start; `commitIdentity` runs the T5 settle
+  and commits under `refreshMutex`); now behaviour-tested.
+- **L1 / H8** `internal/SecureStoreOpener.kt` replaces 4.29's `openSecureStoreWithRecovery` (which DELETED an unreadable
+  store). Live store `sendora_sdk_secure_v2` sealed by `_sendora_sdk_master_key_`; one-time migration copies every entry
+  of `sendora_sdk_secure` (default alias), confirmed, then plain flag `secure_store_version = 2`; the 4.x file is never
+  written or deleted again (a downgrade still opens it — stale). v2 present without the flag (interrupted migration /
+  cleared plain prefs) → v2 wins, the 4.x store is offered once for import. Unreadable content → copy aside
+  (`<name>.unreadable-<ts>`, fsync + length check) then evict; a failed copy fails closed (nothing deleted). Raw view with
+  bytes but no keyset (H8) → copied aside before EncryptedSharedPreferences generates a keyset over it; an aside copy with
+  no keyset is never opened. `recovered()` retries every aside copy each launch under its ORIGINAL name
+  (`RedirectedPrefsContext`: EncryptedSharedPreferences binds encrypted key names to the file name, and Tink reads
+  through `getApplicationContext()`); the auth machine imports their guests into FREE slots at hydrate
+  (`importRecoveredStores`: guest current session → held, auto-restorable; unknown owner → quarantine; identified skipped;
+  marked imported only when every guest found a slot). `SendoraCloud.deleteUnreadableSecureStorage()` (additive) is the
+  ONLY deleter. ⚠ `ContextSecureFiles` / `RedirectedPrefsContext` need a Context — not JVM-tested; the opener is.
+  ⚠ ADR-023: the encrypted tier's FILE moved (`sendora_sdk_secure` → `sendora_sdk_secure_v2`) — a downgrade reads the
+  stale 4.x snapshot; decide MAJOR vs minor at release. Backup rules + README list the new file.
+- **H9** `!storage.isSecureAvailable` at hydrate = `UNKNOWN{storageUnavailable}`, nothing written, the marker KEPT;
+  session verbs fail `SecureStorageUnavailable` at once after one `reopenSecure()` (`AuthStore` seam; `Storage` re-runs
+  the opener); `recoverStorage()` re-opens first.
+- **L2** `refreshAccessToken`'s body (marker → POST → commit → grace-retry arming) runs in `withContext(NonCancellable)`;
+  held refresh (`refreshHeld` → `refreshHeldLocked`) and a quarantine recovery's POST + slot write likewise.
+  `tickProactive` refreshes at once when a grace retry for the CURRENT token exists but is not armed.
+- **L4** `internal/InitGuard.kt`: `init()` once per process, main process only (`ApplicationInfo.processName` vs
+  `Application.getProcessName()` / `/proc/self/cmdline`; unknown = main). ⚠ The wiring needs a Context — the decision is
+  JVM-tested, the call site is not. A second `init()` (e.g. an env switcher) is now IGNORED: restart the process.
+- **D3 Block Store** — `implementation("com.google.android.gms:play-services-auth-blockstore:16.4.0")` (the latest release
+  Gradle resolved from Google Maven via `latest.release` on 2026-10-26 — NOT in the offline cache before, so this one
+  dependency was resolved online); `gradle.lockfile` regenerated (adds blockstore; bumps play-services-base 18.3.0 →
+  18.5.0, -basement 18.3.0 → 18.4.0, -tasks 18.1.0 → 18.2.0, annotation-experimental 1.0.0 → 1.1.0 on the runtime
+  classpaths). No consumer ProGuard rule needed (a hard dependency; GMS ships its own rules). Seam
+  `internal/GuestBackup.kt` (`GuestBackupStore`; production `BlockStoreGuestBackup`, 3 s per call, never throws; JVM fake
+  `FakeGuestBackup`). Two entries (Block Store: 16 per app, 4 KB each): `com.sendoracloud.sdk.guest.current` (the current
+  GUEST: refresh + access token + userId + sid + project + origin) and `…guest.slots` (held + quarantined; access hints
+  dropped oldest first to fit 4 KB). Written (`shouldBackupToCloud = true`) after every confirmed install / rotation /
+  slot change — coalesced, scheduled, from the settled in-memory state; never from UNKNOWN / WITHHELD / pending commit;
+  an identified current session deletes the current entry. ⚠ Nothing is written until the backup has been READ in this
+  process when hydrate found no local session (`backupRestorePending`): the first identity verb (`signInAnonymously` /
+  `identityAttempt`) reads it (bounded; a failed read never blocks, stays pending) and places every unknown guest in a FREE
+  slot — the backed-up current guest as the NEWEST held guest, so `ensureSession()`'s auto-restore brings it back
+  (refresh first; a cloned token's `reuse` quarantines it). Explicit `signOut()` / `deleteAccount()` set plain flag
+  `auth_backup_clear_pending` until the removal is confirmed (or a new guest replaces the entry); while set, the current
+  entry is never restored. ⚠ A REINSTALL after a sign-out whose Block Store delete failed would resurrect that guest (the
+  flag lives in app storage). Opt-out `SendoraCloudConfig.guestCloudBackup = false` (additive, defaulted).
+
+**Guards.** `GuestLossTest` (25 at batch A: G1 ×4, G2, G3 ×2, G5 ×2, G6 ×2, G7, G8, L2 ×3 incl. REAL coroutine cancellation of the
+caller mid-refresh / mid-restore / mid-recovery, H9, L1, L4, D3 ×6). `SecureStoreRecoveryTest` rewritten against the
+opener (`FakeSecureFiles`): migration, interrupted migration, unreadable → aside → retried → imported → explicit delete,
+failed copy fails closed, 4.x unreadable kept, H8, H9 re-open. Conformance drivers converted (in-file notes):
+`refresh_dead.current` (non-deleted verdicts drive an identified account; guest = `deleted` + hint), `sign_in.cas_mismatch`
+(`deleted`), `refresh_dead.held_slot` (move to quarantine; full → `autoRestore = false`), `current_guest_quarantine` (full
+never overwritten, every verdict, unknown occupant, identified boundary), `withheld.discard` (anonymous → held, no revoke;
+limit; unconfirmed; identified unchanged), `reset.keeps_held`, `hydrate.project_mismatch` (+ origin variant),
+`recover_quarantined.as_restore` (+ hint, other origin, SLOT_IS_CURRENT), the release-set behaviour test (asserts the
+TOKEN stays on the device), `n4OccupantCheck` (quarantine takes a free slot; occupant check via the funnel).
+`AuthMachineBehaviourTest` dedupe converted (same token only). `DurabilityReviewTest` T14: `QuarantineRelease` has 6 params.
+251 JVM tests (8 live skipped), 0 failed; `:publishToMavenLocal` green.
+**Mutations** (`scratchpad/and-gl-mut.py`, backups `and-gl-bak__*` / `and-glc-bak__*` for Batch C, restore in `finally` +
+`cmp`, a timeout = red, a non-compiling mutant INVALID → re-expressed), final run on the Batch-C code, red-test counts:
+G1a guest dropped on any verdict but reuse 4 · G1b undeterminable owner treated as identified 3 · G1c full quarantine
+overwrites the oldest 5 · G1d held slot released on any dead verdict 4 · G1e kept held slot stays autoRestore 2 · G1f
+release set widened 4 · G1g unknown occupant not quarantined TIMEOUT (the gap-fill waits forever on a kept limbo) · G2a–f
+no hint current 1 / held 3 / quarantine 1, hold without access 1, rotation keeps old access 1, length bound 1 · G3a hydrate
+ignores origin 2 · G3b every origin matches 4 · G3c record not stamped 2 · G4a withheld guest revoked 2 · G4b withheld hold
+auto-restorable 2 · G5a dedupe by userId 2 · G5b lists include current 2 · G5c held verbs accept current 1 · G5d quarantine
+verbs accept current 2 · G5e no coherence on a landing pending commit 1 · G6a mint key unconfirmed 1 · G6b never cleared
+when durable 3 · G6c dropped when not durable 1 · G7a leftover deleted 1 · G7b stale-blob removes a kept record 1 · G8
+commit without awaiting refresh (lock + T5 settle) 1 · L2a/b/c current / held / quarantine refresh cancellable 1/1/1 · L2d
+tick ignores an unarmed retry 1 · H9 failed open read as signed out 1 · L1a aside without copy 4 · L1b default alias 1 ·
+L1c aside never retried 2 · L1d migration skipped 2 · L1e recovered guests never imported 1 · H8 keyset-less not copied 1 ·
+L4a second init accepted 1 · L4b secondary process accepted 1 · D3a no backup after install 1 · D3b backup never read
+before the mint 6 · D3c unread backup overwritten 1 · D3d signed-out guest resurrected 1 · D3e identified backed up 2 · D3f
+4 KB ignored 1 · D3g sign-out does not mark removal 1. **49 / 49 red.** ⚠ A first run was contaminated mid-way (the shared
+golden changed under it: baseline +1 red) and was re-run whole on the final code.
+
+### Zero guest-loss Batch C (s58.415, Codex review) — version 4.33.0, NOT yet published
+
+Spec: `SPEC-guest-loss-sdk.md` "## Batch C"; findings `review-codex-guest-loss.md` (#1 named `SendoraCloudAuth.kt` held /
+quarantine refresh). Shared rows changed (golden regenerated mid-batch, commit `e928129f`): `GuestReleasedReason` gains
+`quarantined`; `refresh_dead.held_slot` emits `guest_released{quarantined}` then `guest_quarantined`; `withheld.discard`
+emits `guest_held` before `signed_out`.
+
+- **C1 (Codex #1)** `refreshHeld` and `recoverQuarantinedGuest` first re-write and CONFIRM the slot's PENDING rotation
+  (`pendingHeldWrites` / `pendingQuarantineWrites`); still undurable → `STORAGE_UNAVAILABLE`, NO `/token/refresh`. (The
+  `identityAttempt` entry retry already ran but continued on failure — the second restore re-rotated an undurable R2.)
+- **C2 (Codex #3 — verified on Android: T2 let a mint overwrite given-up keys)** `overwriteGuard` = the keys T2 gave up
+  while NO readable session came of it. `guardGivenUpKeys()` in `awaitSettledIfUnknownOnIo` (every session-installing
+  verb) re-reads them: still failing → `STORAGE_UNAVAILABLE`, nothing sent; readable → re-hydrate (the stored guest is the
+  session). `commit(Install)` refuses too (defence in depth: revoke a minted pair, `CasDropped` after a heal). Only an
+  explicit `signOut()` (incl. the T9 deferred one) authorises replacing them. A coherent `auth_session` that became the
+  session clears the guard (the unreadable keys are its own copies). Converted pins (in-file notes): `FaultyStorageTest`
+  FS3 unlocked, conformance `hydrate.read_error` permanent case, `DurabilityReviewTest` T2 locked/unlocked + T9.
+- **C3 (Codex #4 / #7)** a MINT whose session write does not confirm is DROPPED: prefs mirror rolled back to the previous
+  record (or the slot keys cleared in memory), a hold made for it undone, nothing revoked, mint key KEPT, the call fails
+  `STORAGE_UNAVAILABLE`; the retry replays the same guest (B10). Other installs keep the G7 pending commit. (G6's
+  `mintKeyClearPending` now serves only a clear.)
+- **C5** `GuestReleasedReason.QUARANTINED` (additive enum value — ⚠ an exhaustive `when` over the enum stops compiling;
+  the types doc says later values land in a MAJOR: decide at release); held→quarantine emits `GuestReleased(QUARANTINED,
+  endReason)` then `GuestQuarantined`; the withheld move emits `GuestHeld` before `SignedOut(USER)`.
+- C4 is RN-only. Codex #6 (two installations on one token chain) is a documented ADR limit.
+
+**Guards.** `GuestLossTest` +2 (C1 restore + recover under a refused slot write → exactly ONE `/token/refresh`; C2 Codex
+probe: 10 s outage → refused, 0 `/anonymous`, heal → guest A; explicit sign-out authorises) and the G6 test converted to C3
+(drop + keep key + replay + forceNew hold undone). Conformance drivers: `withheld.discard` (emits from the golden),
+`refresh_dead.held_slot` (quarantined then guest_quarantined). 253 JVM tests (8 live skipped), 0 failed.
+**Mutations** (same script, backups `and-glc-bak__*`): C1a held / C1b quarantine slot re-presented while undurable 1/1 ·
+C2a no re-read before a verb 5 · C2c sign-out does not authorise 2 · C2d never re-hydrated when readable 2 · C3a undurable
+mint installed + returned 1 · C3b hold not undone 1 · C3c mirror not rolled back 1 · C5a old event order 2 · C5b reported as
+`dead` 2 · C5c no `guest_held` 1. **11 / 12 red.** GREEN, equivalent: C2b (the install-time guard) — every public
+session-installing verb passes `awaitSettledIfUnknown` (passkeys via `storageGate`) where C2a's re-read refuses first; the
+install guard is defence in depth for a future verb that skips it. Combined A + C: **60 / 61 red** (`scratchpad/and-gl-mut.log`).
+
+## Unreleased — TicketHistory asks (s58.406) — version 4.33.0, NOT yet published
+
+`SendoraCloudSupport.kt`: (1) `listMyTickets(widgetId, statuses, activeOnly, limit)` — NEW overload (defaults);
+`listMyTickets(widgetId)` kept (JVM signature unchanged) and forwards; Kotlin picks it for a bare call (fewest
+unspecified defaults). `myTicketsQuery` validates BEFORE the token lookup → `INVALID_ARGUMENT` (status 0), no request;
+query `?statuses=a,b&activeOnly=true&limit=N`, none → no `?`.
+(1b) CURSOR PAGING (backend moved to `{data, pagination:{limit, nextCursor}}`, never more than `limit` rows; the old
+"newest N plus active/unread extras" is gone): `listMyTicketsPage(widgetId, cursor, limit, statuses, activeOnly):
+SendoraMyTicketPage(tickets, nextCursor)` (data class); the filtered `listMyTickets` overload =
+`listMyTicketsPage(cursor = null).tickets` (first page; its JVM signature is unchanged). `myTicketsQuery(…, cursor)`
+refuses an empty cursor (`INVALID_ARGUMENT`, before the token lookup) and appends `&cursor=` LAST via `URLEncoder`
+(`+`→`%20`, so `~` goes as `%7E` — iOS sends it raw; both decode the same). `nextCursor` read from the envelope
+(`AuthTransport.get` returns the whole map) at `pagination.nextCursor`; absent / null / "" → null (older server = one
+page). Tests use `myTicketsPath` — never a literal `/widgets/<id>/my-tickets` (the backend golden test scans `src/`). (2) `SendoraSupportException.activeTicketId`
+(`var … private set`) + a secondary 4-arg constructor; the 3-arg primary constructor untouched (binary-compatible);
+`data()` reads `error.details.ticketId` only for `ACTIVE_TICKET_EXISTS`. (3) `presentTicketHistory` (its `limit` = page size of the hosted list, which pages with "Load more") NEW overload
+`(activity, widgetId, theme, accent, readOnlyFinished, ticketId, statuses, activeOnly, limit, onResult)`; the 4.27.0
+one is unchanged and forwards. ⚠⚠ `readOnlyFinished` (a `Boolean`) MUST stay the first new parameter: with `ticketId:
+String?` there, the 4.27.0 positional call `presentTicketHistory(a, id, theme, accent, null)` was an overload
+ambiguity (`null` fits both `onResult` and `String?`) — caught by the compile-only
+`preExistingCallShapesStillCompile` in the test file. URL from the pure `ticketHistoryUrl(...)` (replaces
+`Uri.buildUpon`, which the JVM suite cannot run; `URLEncoder` as `contactUrl`): lenient — UUID `ticketId` only, unknown
+statuses dropped, `activeOnly` wins, `limit` 1..50, flags `=1`, token `#access=`.
+Guard `SupportTicketFiltersTest` (12: +4 paging, + the compile-only call shapes). 168 JVM tests (8 live skipped);
+`:compileReleaseKotlin` green. Mutations (`scratchpad/mutate406.py`, backups `s406_android_M<n>_bak_*`, restored
+byte-identical), each 1 red test / 164: limit unchecked · statuses+activeOnly · 409 ticketId dropped · hosted ticketId
+not UUID-checked · list query not sent · unknown status accepted. Paging (`scratchpad/mutate406p.py`, backups
+`s406p_android_M<n>_bak_*`, restored byte-identical), red / 168: cursor sent unencoded 2 tests · empty cursor let
+through 1 · `pagination.nextCursor` not read 1.
+⚠ `scripts/check-sdk-snippets.mjs` does NOT resolve Kotlin `SendoraCloud.support.*` calls at all (pre-existing): its
+class regex takes the first `{` of the constructor's lambda default as the class body, so `SendoraCloudSupport` is
+never indexed and every Android support snippet passes unchecked (a misspelled method passes; the Swift ones do get
+checked).
+
+## 4.32.0 (s58.405-k) — published — keep a held guest's support tickets on discard
 
 New overload `discardHeldGuest(id, keepSupportTickets = true)` (no default on the flag, so existing calls stay unambiguous; the old verb forwards with false →
 byte-identical request). On: withheld gate → not identified → `KEEP_TICKETS_REQUIRES_IDENTIFIED` (config, nothing sent) →

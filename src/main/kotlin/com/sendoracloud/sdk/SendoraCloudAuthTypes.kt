@@ -63,10 +63,12 @@ enum class AuthUserUpdatedCause(val wire: String) {
 
 /**
  * Every exit from a held slot names one ([AuthStateChange.GuestReleased]).
- * ⚠ [DEAD] = "the server said unavailable when the held token was presented"
- * (`endReason` ∈ deleted|revoked|expired). It is NOT an erasure signal and it
- * conflates deleted-elsewhere, merged-elsewhere and expired: a UI must say
+ * ⚠ [DEAD] = "the server CONFIRMED the account gone when the held token was presented" (`endReason` `deleted` — since
+ * s58.415 the only verdict that drops a guest's token; it was deleted|revoked|expired before). A UI must still say
  * "unavailable", never "progress lost".
+ * [QUARANTINED] (s58.415, additive) = the held guest's token was refused with any other verdict and MOVED to a
+ * quarantine slot (followed by `GuestQuarantined`) — the guest is not gone: [SendoraCloudAuth.getQuarantinedGuests].
+ * ⚠ Branch with an `else`.
  */
 enum class GuestReleasedReason(val wire: String) {
     CLAIMED("claimed"),
@@ -74,6 +76,7 @@ enum class GuestReleasedReason(val wire: String) {
     DISCARDED("discarded"),
     DEAD("dead"),
     RESET("reset"),
+    QUARANTINED("quarantined"),
 }
 
 /**
@@ -94,6 +97,17 @@ data class HeldGuestSummary(
 )
 
 /**
+ * ADR-033 rev 3 §3.8 — one quarantined guest as [SendoraCloudAuth.getQuarantinedGuests] reports it: the slot
+ * MINUS its token. A quarantined guest's refresh came back `reuse` (its token was spent and the successor never
+ * reached this device); it is never auto-restored and never refreshed in the background. Newest first.
+ */
+data class QuarantinedGuestSummary(
+    val userId: String,
+    val quarantinedAt: Long,
+    val project: String?,
+)
+
+/**
  * What [SendoraCloudAuth.withheld] returns while `status() == WITHHELD`. Never
  * exposes tokens. `userId` is there so a `sub`-keyed backend can record
  * oldSub → newSub BEFORE calling [SendoraCloudAuth.discardWithheld].
@@ -104,7 +118,22 @@ data class WithheldInfo(
     val userId: String,
     val isAnonymous: Boolean,
 ) {
-    val reason: String get() = "project_mismatch"
+    /**
+     * `"project_mismatch"`, or (s58.415, G3, additive) `"origin_mismatch"`: the stored session was issued by ANOTHER API
+     * origin than the configured `apiBaseUrl` (a staging build over prod, an env switch) — nothing is sent to the
+     * configured host, nothing is written; [expectedOrigin] / [actualOrigin] name both. A body property (like
+     * `AuthStateChange.Initial.storageUnavailable`), so the 4.26 constructor / `copy` / `equals` are unchanged.
+     */
+    var reason: String = "project_mismatch"
+        internal set
+
+    /** (s58.415) The configured API origin, on an `origin_mismatch`; else `null`. */
+    var expectedOrigin: String? = null
+        internal set
+
+    /** (s58.415) The origin the stored session was issued by, on an `origin_mismatch`; else `null`. */
+    var actualOrigin: String? = null
+        internal set
 }
 
 /**

@@ -48,6 +48,19 @@ class ApiClientRetryTest {
     }
 
     @Test
+    fun `a token refresh is exempt from the breaker - its grace retry must reach the server (rev 3)`() = runBlocking {
+        val c = client()
+        answer(503, """{"success":false,"error":{"code":"OVERLOADED","message":"m"}}""", "Retry-After" to "120")
+        c.requestWithDetails("POST", "/events/batch", emptyMap())
+        assertEquals("an unrelated 503 holds the client", 120_000L, c.breakerWaitMs())
+        assertNull("other calls are refused locally", c.post("/events", emptyMap()))
+        answer(200, """{"success":true,"data":{"tokens":{"accessToken":"a","refreshToken":"r","expiresIn":3600}}}""")
+        val env = c.post("/auth-service/token/refresh", mapOf("refreshToken" to "rt"))
+        assertEquals("the refresh still leaves the device", true, env?.get("success"))
+        assertEquals(2, hits)
+    }
+
+    @Test
     fun `a 429's whole-client hold is clamped to 60 s, the full wait is surfaced`() = runBlocking {
         val c = client()
         answer(429, """{"success":false,"error":{"code":"RATE_LIMITED","message":"m","details":{"retryAfterSeconds":600}}}""", "Retry-After" to "600")

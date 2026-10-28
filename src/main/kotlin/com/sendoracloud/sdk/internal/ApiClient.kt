@@ -155,7 +155,11 @@ internal class ApiClient(
     }
 
     override suspend fun post(path: String, body: Map<String, Any?>, extraHeaders: Map<String, String>?): Map<String, Any?>? {
-        if (shouldSkip()) return null
+        // ADR-033 rev 3 §3.8 (INV-16 C): a token refresh is EXEMPT from the client-wide breaker. Its grace retries
+        // (2/5/15/35 s, same token) must reach the server inside its 60 s replay window — a breaker held by an
+        // unrelated `/events` 5xx would turn a recoverable lost response into `reuse`. Its own retries are bounded
+        // by that schedule and the cron backoff; its answers still feed the breaker for everyone else.
+        if (!path.endsWith(REFRESH_PATH) && shouldSkip()) return null
         return withTimeoutOrNull(10_000L) {
             withContext(Dispatchers.IO) { request("POST", path, body, extraHeaders) }
         }
@@ -334,6 +338,10 @@ internal class ApiClient(
      */
     private fun shouldSkip(): Boolean {
         return clock() < nextAllowedAfter.get()
+    }
+
+    private companion object {
+        const val REFRESH_PATH = "/auth-service/token/refresh"
     }
 
     /** Classify one answer for the breaker. Internal for the JVM suite. */

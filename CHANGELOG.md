@@ -1,5 +1,73 @@
 # Changelog
 
+## 4.33.0 — guest accounts survive storage and network failures (s58.415)
+
+- **A guest account is never lost to a storage or network failure (s58.415, ADR-033 rev 3 §3.8 + ADR-036).** A guest's
+  refresh token is its only credential, so the SDK now treats it that way:
+  - Every refresh writes a marker first and keeps the old token until the new pair is confirmed on disk; a lost answer is
+    retried with the same token (2 / 5 / 15 / 35 s) and the server recovers a spent guest token whose successor was never
+    used (no time limit).
+  - A storage READ that fails is never read as "signed out": `status()` stays `"unknown"` (`initial.storageUnavailable`),
+    nothing is written or minted, and session verbs reject `STORAGE_UNAVAILABLE` (kind `network`, retryable) after 10 s.
+    Nothing is ever written over a value the SDK could not read.
+  - `ensureSession()` / `signInAnonymously()` return a new guest only once its session is on disk — otherwise
+    `STORAGE_UNAVAILABLE` and a retry gets the SAME guest.
+  - A dead refresh on a guest throws its token away only when the server confirms the account was deleted (the SDK sends
+    its last access token as `accessTokenHint`). Every other verdict moves the guest to a **quarantine** slot:
+    `guest_quarantined` event, `getQuarantinedGuests()`, `recoverQuarantinedGuest(id)`, `discardQuarantinedGuest(id)`
+    (`QUARANTINE_UNRECOVERABLE` when the server cannot recover it yet). A held guest is released only on `deleted`; any
+    other dead verdict moves it to quarantine (`guest_released{reason: 'quarantined'}` — new additive reason).
+  - Sessions are bound to the API origin that issued them: a build pointed at another backend sees the stored session as
+    `withheld` (`reason: "origin_mismatch"`) and never sends its token there.
+  - `discardWithheld()` / `signOut()` while withheld: an anonymous session (another project's guest) is moved to a held
+    slot and never revoked (`guest_held`); no free slot → `HELD_GUEST_LIMIT`.
+  - Slot verbs refuse the CURRENT user's own slot (`SLOT_IS_CURRENT`); held / quarantined lists never show it.
+- **Guest `signOut()`** drops and revokes the guest's token like an account's (Firebase / Supabase behaviour);
+  `signOut({ discardGuest: true })` also erases the guest server-side. While storage is unreadable, `signOut()` defers
+  (deletes nothing) and runs when storage reads again.
+- **Android:** the guest session is backed up to **Google Block Store** (adds
+  `com.google.android.gms:play-services-auth-blockstore:16.4.0`, which also raises Play services base / basement /
+  tasks minors; opt out with `SendoraCloudConfig(guestCloudBackup = false)`), so a reinstall or a new phone restores the
+  guest. The encrypted store moved to a dedicated master key and a new file (`sendora_sdk_secure_v2`, migrated once); an
+  unreadable store is set aside and retried, never deleted — `SendoraCloud.deleteUnreadableSecureStorage()` is the only
+  way to remove it. `init()` runs once and only in the main process (a second call is ignored — restart the process to
+  switch environments). A refresh is not cancelled with the caller's coroutine. `GuestReleasedReason.QUARANTINED` is a
+  new value — keep an `else` branch.
+
+- **Passkey failures say what happened (s58.415).** A server refusal (429, `ACCOUNT_LOCKED`, a bad assertion, 5xx) read as
+  "Malformed … response" (`Unknown`, not retryable) and offline as `Unknown` too. They are now classified like every other
+  sign-in: `Network` offline, `Unauthorized` for a bad assertion, `Unknown` carrying the real `kind` + `code` otherwise
+  (`PasskeyError.Unknown` gained defaulted `kind` / `code` with `@JvmOverloads` — the one-argument constructor and the
+  class set are unchanged). Guard `PasskeyFailureTest` (7).
+
+- **`push.trackOpen(sendId, clickAction)` is recorded (s58.415).** It sent `{ sendId, clickAction }` and
+  `trackPushOpenSchema` requires `pushSendId` → every open answered 422. It now sends `pushSendId` / `action` (iOS
+  already did). The server accepts the old names too from s58.415. Signature unchanged.
+
+- **`resetPassword(token, newPassword)` works (s58.415, audit E11).** It sent `{ token, newPassword }` and the server's
+  schema reads `password`, so every in-app password reset answered 422 (only the hosted reset page worked). It now
+  sends `password`. The server accepts both names from s58.415 on, so already-installed versions work too. Signature
+  unchanged.
+
+- **`listMyTickets(widgetId, statuses, activeOnly, limit)`** — a new overload returning the FIRST page
+  (`listMyTickets(widgetId)` is unchanged and sends the same request). `statuses` (any of `open`, `pending`,
+  `resolved`, `closed`), `activeOnly` (open / pending only) and `limit` (page size, 1–50, server default 50) each go on
+  the query only when given. A bad option — `limit` outside 1–50, an empty or unknown status, `statuses` together with
+  `activeOnly` — throws `SendoraSupportException` code `INVALID_ARGUMENT` and nothing is sent.
+- **`listMyTicketsPage(widgetId, cursor, limit, statuses, activeOnly): SendoraMyTicketPage`** — cursor paging:
+  `tickets` plus `nextCursor` (null on the last page). Pass null for the first page, then each `nextCursor` until null;
+  the cursor is opaque and sent percent-encoded. An empty cursor throws `INVALID_ARGUMENT` (nothing sent). An older
+  server that does not page answers with no `nextCursor` — one page.
+- **`createTicket` → 409 `ACTIVE_TICKET_EXISTS`** when the player already has an active ticket: the thrown
+  `SendoraSupportException` carries the new `activeTicketId` (null on every other error). The 3-argument constructor
+  is unchanged.
+- **`presentTicketHistory(activity, widgetId, theme, accent, readOnlyFinished, ticketId, statuses, activeOnly, limit,
+  onResult)`** — a new overload (the 4.27.0 one is unchanged and forwards): open one ticket directly (`ticketId`,
+  ignored unless a UUID), show resolved / closed tickets read-only, and filter the list; `limit` is the page size of
+  the hosted list, which shows "Load more" for the rest. Lenient: an invalid option is
+  left off the page's URL so the screen always opens; `activeOnly` wins over `statuses`. Use named arguments.
+- Needs the s58.406 backend + hosted pages (older servers ignore the query options).
+
 ## 4.32.0 — a held guest's support tickets can move to the account on discard
 
 - **`discardHeldGuest(id, keepSupportTickets = true)` keeps the player's support conversation.** The guest's support tickets — with their replies, rating and read

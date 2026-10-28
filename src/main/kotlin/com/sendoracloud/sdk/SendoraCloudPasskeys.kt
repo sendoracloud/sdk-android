@@ -61,6 +61,12 @@ class SendoraCloudPasskeys internal constructor(
      * never completes leaves the caller signed in as whoever they were.
      */
     private val installSession: suspend (Map<String, Any?>) -> SendoraCloudAuthUser?,
+    /**
+     * (ADR-033 rev 3 step-2, review M3) The INV-17 gate every other sign-in passes: while the stored session cannot be
+     * read, wait the `STORAGE_UNAVAILABLE` window and refuse — BEFORE the system sheet and before the server mints
+     * anything. `null` = go ahead.
+     */
+    private val storageGate: suspend () -> Throwable? = { null },
 ) {
     /**
      * [kind] mirrors [SendoraCloudAuthErrorKind] (4.12.0) so a caller can branch
@@ -80,7 +86,16 @@ class SendoraCloudPasskeys internal constructor(
         class CredentialManagerFailed(message: String) : PasskeyError(message, SendoraCloudAuthErrorKind.UNKNOWN)
         class Network(message: String) : PasskeyError(message, SendoraCloudAuthErrorKind.NETWORK)
         class Unauthorized(message: String) : PasskeyError(message, SendoraCloudAuthErrorKind.INVALID_CREDENTIAL)
-        class Unknown(message: String) : PasskeyError(message, SendoraCloudAuthErrorKind.UNKNOWN)
+        /**
+         * 4.33.0 (s58.415): a server refusal carries its real [kind] (rate limited, locked, server…) and the server [code]
+         * — it was always UNKNOWN. `@JvmOverloads` keeps the one-argument constructor; the class set is unchanged, so an
+         * exhaustive `when` still compiles.
+         */
+        class Unknown @JvmOverloads constructor(
+            message: String,
+            kind: SendoraCloudAuthErrorKind = SendoraCloudAuthErrorKind.UNKNOWN,
+            val code: String? = null,
+        ) : PasskeyError(message, kind)
     }
 
     /**
@@ -109,7 +124,7 @@ class SendoraCloudPasskeys internal constructor(
             client.post("/auth-service/passkeys/register/start", emptyMap(), headers)
         }.getOrElse { return Result.failure(PasskeyError.Network(it.message ?: "register/start failed")) }
         val optionsJson = (startRes?.get("data") as? Map<*, *>)
-            ?: return Result.failure(PasskeyError.Unknown("Malformed register/start response"))
+            ?: return Result.failure(passkeyFailureOf(startRes, "register/start"))
         @Suppress("UNCHECKED_CAST")
         val requestJson = JSONObject(optionsJson as Map<String, Any?>).toString()
 
@@ -133,7 +148,7 @@ class SendoraCloudPasskeys internal constructor(
             client.post("/auth-service/passkeys/register/finish", finishBody, headers)
         }.getOrElse { return Result.failure(PasskeyError.Network(it.message ?: "register/finish failed")) }
         val data = finishRes?.get("data") as? Map<*, *>
-            ?: return Result.failure(PasskeyError.Unknown("Malformed register/finish response"))
+            ?: return Result.failure(passkeyFailureOf(finishRes, "register/finish"))
         val id = data["id"] as? String
             ?: return Result.failure(PasskeyError.Unknown("Server omitted passkey id"))
         return Result.success(
@@ -156,6 +171,7 @@ class SendoraCloudPasskeys internal constructor(
         if (!secureAvailable()) {
             return Result.failure(SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences unavailable"))
         }
+        storageGate()?.let { return Result.failure(it) }
 
         // 1. Backend hands us the WebAuthn challenge. Requires either
         //    an API key auth header (handled by ApiClient) — passkey
@@ -165,7 +181,7 @@ class SendoraCloudPasskeys internal constructor(
         val startRes = runCatching { client.post("/auth-service/passkeys/authenticate/start", startBody) }
             .getOrElse { return Result.failure(PasskeyError.Network(it.message ?: "authenticate/start failed")) }
         val optionsJson = (startRes?.get("data") as? Map<*, *>)
-            ?: return Result.failure(PasskeyError.Unknown("Malformed authenticate/start response"))
+            ?: return Result.failure(passkeyFailureOf(startRes, "authenticate/start"))
         @Suppress("UNCHECKED_CAST")
         val requestJson = JSONObject(optionsJson as Map<String, Any?>).toString()
 
@@ -194,9 +210,15 @@ class SendoraCloudPasskeys internal constructor(
 
         @Suppress("UNCHECKED_CAST")
         val payload = finishRes?.get("data") as? Map<String, Any?>
-            ?: return Result.failure(PasskeyError.Unknown("Malformed authenticate/finish response"))
-        val installed = installSession(payload)
-            ?: return Result.failure(PasskeyError.Unknown("Failed to install session"))
+            ?: return Result.failure(passkeyFailureOf(finishRes, "authenticate/finish"))
+        // A typed refusal from the install (STORAGE_UNAVAILABLE, a held-guest limit) is returned, never thrown raw.
+        val installed = try {
+            installSession(payload)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return Result.failure(e)
+        } ?: return Result.failure(PasskeyError.Unknown("Failed to install session"))
         return Result.success(installed)
     }
 
@@ -257,4 +279,25 @@ private fun org.json.JSONArray.toListAny(): List<Any?> {
         }
     }
     return out
+}
+
+/**
+ * s58.415: what a passkey call that did not succeed MEANS. A null answer is offline (NETWORK); an error envelope is
+ * classified exactly as the auth surface classifies it (`SendoraCloudAuthErrorKind.classify` on the code and the
+ * stamped HTTP status) — it used to read as "Malformed response" (UNKNOWN), so a 429, an `ACCOUNT_LOCKED` and a bad
+ * assertion were indistinguishable. A 2xx body without the expected field is still malformed.
+ */
+internal fun passkeyFailureOf(res: Map<String, Any?>?, label: String): SendoraCloudPasskeys.PasskeyError {
+    if (res == null) return SendoraCloudPasskeys.PasskeyError.Network("$label: no response")
+    @Suppress("UNCHECKED_CAST")
+    val err = res["error"] as? Map<String, Any?>
+    if (res["success"] == true || err == null) return SendoraCloudPasskeys.PasskeyError.Unknown("Malformed $label response")
+    val code = err["code"] as? String
+    val status = (err["status"] as? Number)?.toInt()
+    val message = err["message"] as? String ?: "$label failed"
+    return when (val kind = SendoraCloudAuthErrorKind.classify(code, status)) {
+        SendoraCloudAuthErrorKind.INVALID_CREDENTIAL -> SendoraCloudPasskeys.PasskeyError.Unauthorized(message)
+        SendoraCloudAuthErrorKind.NETWORK -> SendoraCloudPasskeys.PasskeyError.Network(message)
+        else -> SendoraCloudPasskeys.PasskeyError.Unknown(message, kind, code)
+    }
 }

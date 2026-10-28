@@ -45,6 +45,12 @@ tasks.withType<Test>().configureEach {
     listOf("SENDORA_LIVE", "SENDORA_API", "SENDORA_PK", "SENDORA_LOG_AUTH", "SENDORA_LIVE_NONCE", "SENDORA_LIVE_RESULT", "SENDORA_ORG_ID")
         .forEach { k -> System.getenv(k)?.let { v -> environment(k, v) } }
     outputs.upToDateWhen { System.getenv("SENDORA_LIVE") != "1" }
+    // ⚠ s58.415: the conformance suite READS the shared table (packages/shared, outside this project). Without it as a
+    // declared input, a changed table left this task UP-TO-DATE and the pre-push Android gate replayed a stale pass
+    // (found while folding the ADR-037 rows). Every repo file a test reads belongs here.
+    // A fileTree, not inputs.dir: the public mirror (JitPack) has no packages/shared, and a missing tree is empty.
+    inputs.files(fileTree(rootProject.file("../shared/src/auth-machine")), fileTree(rootProject.file("../shared/src/types")))
+        .withPropertyName("sharedAuthMachineFixture").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 dependencies {
@@ -55,6 +61,11 @@ dependencies {
     // SDK keeps minSdk = 26 by gating Build.VERSION.SDK_INT in SendoraCloudPasskeys).
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+    // Google Block Store (s58.415, zero guest-loss, operator decision D3) — a GUEST's session (and the held /
+    // quarantined guests) is backed up here so it survives a reinstall and moves to a new phone. 16.4.0 = the latest
+    // release on Google Maven when added (resolved via `latest.release`, 2026-10-26). Best effort: a device without
+    // Play services just has no backup. `SendoraCloudConfig.guestCloudBackup = false` opts out.
+    implementation("com.google.android.gms:play-services-auth-blockstore:16.4.0")
     // Geofencing (s58.22) — Google Play Services Location for region monitoring.
     // Host app must also include this; declared `compileOnly` so SDK doesn't
     // force-pull a Google Play dependency on customers that don't need geofences.
@@ -83,7 +94,7 @@ afterEvaluate {
                 groupId = "com.sendoracloud"
                 artifactId = "sdk-android"
                 // Keep in lockstep with internal/SdkVersion.kt SDK_VERSION (ADR-023 §7).
-                version = "4.32.0"
+                version = "4.33.0"
                 pom {
                     name.set("Sendora Cloud Android SDK")
                     description.set("Deep linking, attribution, and event tracking for Android.")

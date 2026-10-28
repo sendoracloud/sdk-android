@@ -63,10 +63,20 @@ internal data class HeldGuest(
     val heldAt: Long,
     val project: String?,
     val autoRestore: Boolean,
+    /**
+     * (s58.415, G2) the session's last ACCESS token, sent as `accessTokenHint` when the slot is refreshed (the server can
+     * then answer a truthful `deleted`). Written at hold time and on every slot rotation; absent on older records. A
+     * credential: the slot lives in the secure tier only.
+     */
+    val accessToken: String? = null,
+    /** (s58.415, G3) scheme + host[:port] of the API that issued the token. Another origin → never presented (reserved). */
+    val origin: String? = null,
 ) {
     val v: Int get() = 1
 
-    fun toJson(): String = JSONObject().apply {
+    fun toJson(): String = toJsonObject().toString()
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
         put("v", v)
         put("userId", userId)
         put("sid", sid ?: JSONObject.NULL)
@@ -75,15 +85,18 @@ internal data class HeldGuest(
         put("heldAt", heldAt)
         put("project", project ?: JSONObject.NULL)
         put("autoRestore", autoRestore)
-    }.toString()
+        accessToken?.let { put("accessToken", it) }
+        origin?.let { put("origin", it) }
+    }
 
     companion object {
         /**
          * `null` = unreadable (a reader that sees a `v` it does not know KEEPS
          * the slot and ignores it — never clears, INV-9).
          */
-        fun fromJson(raw: String): HeldGuest? = runCatching {
-            val o = JSONObject(raw)
+        fun fromJson(raw: String): HeldGuest? = runCatching { fromJsonObject(JSONObject(raw)) }.getOrNull()
+
+        fun fromJsonObject(o: JSONObject): HeldGuest? = runCatching {
             if (o.optInt("v", -1) != 1) return null
             val userId = o.optString("userId", "")
             val refresh = o.optString("refreshToken", "")
@@ -96,13 +109,73 @@ internal data class HeldGuest(
                 heldAt = o.optLong("heldAt", 0L),
                 project = o.optStringOrNull("project"),
                 autoRestore = o.optBoolean("autoRestore", true),
+                accessToken = o.optStringOrNull("accessToken")?.takeIf { it.isNotEmpty() },
+                origin = o.optStringOrNull("origin")?.takeIf { it.isNotEmpty() },
             )
         }.getOrNull()
     }
 }
 
-/** A physical `auth_held_<i>` value: the raw string (always kept) + its parse (may be null). */
-internal class HeldSlot(val raw: String, val parsed: HeldGuest?)
+/**
+ * A physical `auth_held_<i>` value: the raw string (always kept) + its parse (may be null).
+ * [unreadable] (rev 3, INV-17): the READ errored — the bytes are unknown, so the slot is RESERVED exactly like an
+ * unparseable one: it counts toward T, is never handed to a new hold, never released, never rewritten.
+ */
+internal class HeldSlot(val raw: String, val parsed: HeldGuest?, val unreadable: Boolean = false)
+
+/**
+ * ADR-033 rev 3 §3.8 — ONE quarantine slot (`auth_quarantine_<i>`, `QuarantinedGuest` in `packages/shared`):
+ * the CURRENT guest whose refresh came back `reuse`. No access token, no user blob. `quarantinedAt` orders the
+ * slots (the oldest is overwritten when all three are full).
+ */
+internal data class QuarantinedGuest(
+    val userId: String,
+    val sid: String?,
+    val refreshToken: String,
+    val quarantinedAt: Long,
+    val project: String?,
+    /** (s58.415, G2) the last access token — sent as `accessTokenHint`; written at quarantine time and on every rotation. */
+    val accessToken: String? = null,
+    /** (s58.415, G3) the API origin that issued the token; another origin → never presented (reserved). */
+    val origin: String? = null,
+) {
+    fun toJson(): String = toJsonObject().toString()
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("v", 1)
+        put("userId", userId)
+        put("sid", sid ?: "")
+        put("refreshToken", refreshToken)
+        put("quarantinedAt", quarantinedAt)
+        put("project", project ?: JSONObject.NULL)
+        accessToken?.let { put("accessToken", it) }
+        origin?.let { put("origin", it) }
+    }
+
+    companion object {
+        /** `null` = unparseable / unknown `v` — the caller RESERVES the slot (never free, never overwritten). */
+        fun fromJson(raw: String): QuarantinedGuest? = runCatching { fromJsonObject(JSONObject(raw)) }.getOrNull()
+
+        fun fromJsonObject(o: JSONObject): QuarantinedGuest? = runCatching {
+            if (o.optInt("v", -1) != 1) return null
+            val userId = o.optString("userId", "")
+            val refresh = o.optString("refreshToken", "")
+            if (userId.isEmpty() || refresh.isEmpty()) return null
+            QuarantinedGuest(
+                userId = userId,
+                sid = o.optStringOrNull("sid")?.takeIf { it.isNotEmpty() },
+                refreshToken = refresh,
+                quarantinedAt = o.optLong("quarantinedAt", 0L),
+                project = o.optStringOrNull("project"),
+                accessToken = o.optStringOrNull("accessToken")?.takeIf { it.isNotEmpty() },
+                origin = o.optStringOrNull("origin")?.takeIf { it.isNotEmpty() },
+            )
+        }.getOrNull()
+    }
+}
+
+/** A physical `auth_quarantine_<i>` value; `parsed == null` (unparseable or [unreadable]) = RESERVED. */
+internal class QuarantineSlot(val raw: String, val parsed: QuarantinedGuest?, val unreadable: Boolean = false)
 
 /** The decoded `auth_session` record. Any field may be absent on a torn write. */
 internal data class SessionRecordParts(
@@ -112,6 +185,8 @@ internal data class SessionRecordParts(
     val expiresAt: Long,
     /** Held-guest userIds whose `POST /guest/held` report has not succeeded yet (B15, non-secret). */
     val heldReportPending: List<String>,
+    /** (s58.415, G3) the API origin the session was issued by; `null` = an older record (treated as matching). */
+    val origin: String? = null,
 )
 
 internal object AuthCodecs {
@@ -165,13 +240,15 @@ internal object AuthCodecs {
         )
     }
 
-    fun sessionToJson(record: AuthRecord, heldReportPending: List<String>): String = JSONObject().apply {
+    /** [origin] (s58.415, G3, additive key): the configured API origin; a 4.25 / 4.26 reader ignores it. */
+    fun sessionToJson(record: AuthRecord, heldReportPending: List<String>, origin: String? = null): String = JSONObject().apply {
         put("v", 2)
         put("user", userToJson(record.user))
         put("accessToken", record.accessToken)
         put("refreshToken", record.refreshToken)
         put("accessExpiresAt", record.expiresAt)
         put("heldReportPending", JSONArray(heldReportPending))
+        origin?.let { put("origin", it) }
     }.toString()
 
     /** Total: a torn record still yields whatever parts it carries (INV-9 decides what they mean). */
@@ -184,6 +261,7 @@ internal object AuthCodecs {
             refreshToken = o.optStringOrNull("refreshToken"),
             expiresAt = o.optLong("accessExpiresAt", 0L),
             heldReportPending = pending,
+            origin = o.optStringOrNull("origin")?.takeIf { it.isNotEmpty() },
         )
     }.getOrNull()
 }
@@ -191,3 +269,23 @@ internal object AuthCodecs {
 /** `opt` that maps JSON null AND absence to Kotlin null, and refuses non-strings. */
 internal fun JSONObject.optStringOrNull(key: String): String? =
     if (!has(key) || isNull(key)) null else opt(key) as? String
+
+/**
+ * (s58.415, G3) The ORIGIN of an API base URL — scheme + host[:port], lower case, the scheme's default port dropped
+ * (lockstep with RN `apiOrigin`). Stamped on the session record and every held / quarantine slot; a stored token whose
+ * origin differs from the configured one is never sent to the configured host. Unparseable → the trimmed URL itself.
+ */
+internal fun apiOrigin(apiUrl: String): String {
+    val m = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://(?:[^/?#@]*@)?([^/?#]*)").find(apiUrl.trim())
+        ?: return apiUrl.trim().trimEnd('/').lowercase()
+    val scheme = m.groupValues[1].lowercase()
+    var host = m.groupValues[2].lowercase()
+    if ((scheme == "https" && host.endsWith(":443")) || (scheme == "http" && host.endsWith(":80"))) host = host.substringBeforeLast(':')
+    return "$scheme://$host"
+}
+
+/** (s58.415, G1) The occupant name of a quarantined token whose owner could not be determined: `unknown:<16 hex of sha256>`. */
+internal fun unknownOccupant(refreshToken: String): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(refreshToken.toByteArray(Charsets.UTF_8))
+    return "unknown:" + digest.joinToString("") { "%02x".format(it) }.substring(0, 16)
+}

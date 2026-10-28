@@ -184,9 +184,11 @@ class AuthErrorCoercionTest {
         val cancelFirst = Regex(
             """catch \(e: CancellationException\) \{\s*throw e\s*\} catch \(t: Throwable\)""",
         )
+        // ⚠ 3 since step-2 (s58.415, review M6): the plain `signOut()` overload has its own never-throw catch-all, and it
+        // too must let a cancellation through first.
         assertEquals(
-            "guardedResult + guardedValue both rethrow CancellationException first",
-            2,
+            "guardedResult + guardedValue + signOut() all rethrow CancellationException first",
+            3,
             cancelFirst.findAll(source).count(),
         )
     }

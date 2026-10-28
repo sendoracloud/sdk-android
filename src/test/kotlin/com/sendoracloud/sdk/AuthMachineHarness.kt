@@ -4,6 +4,7 @@ import com.sendoracloud.sdk.internal.AuthKeys
 import com.sendoracloud.sdk.internal.AuthStore
 import com.sendoracloud.sdk.internal.AuthTransport
 import com.sendoracloud.sdk.internal.RefreshCron
+import com.sendoracloud.sdk.internal.StorageReadException
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONObject
 import java.io.File
@@ -25,10 +26,29 @@ import java.util.Base64
 
 internal data class StoreWrite(val tier: String, val key: String, val value: Any?)
 
-internal class RecordingStore(override val isSecureAvailable: Boolean = true) : AuthStore {
+internal class RecordingStore(isSecureAvailable: Boolean = true) : AuthStore {
+    /** (s58.415, H9) whether the secure tier OPENED; [reopenSecure] answers it again (flip it to model a later open). */
+    @Volatile var secureOpen: Boolean = isSecureAvailable
+    override val isSecureAvailable: Boolean get() = secureOpen
+    override fun reopenSecure(): Boolean = secureOpen
+    /** (s58.415, L1) aside stores that "open now", and the names the machine marked imported. */
+    val recovered = mutableListOf<com.sendoracloud.sdk.internal.RecoveredSecureStore>()
+    val imported = mutableListOf<String>()
+    override fun recoveredStores() = recovered.filter { it.name !in imported }
+    override fun markRecoveredImported(name: String) { imported += name }
     val secure = linkedMapOf<String, Any>()
     val plain = linkedMapOf<String, Any>()
     val writes = mutableListOf<StoreWrite>()
+
+    /**
+     * (ADR-033 rev 3) The durability faults. [readErrors] = secure keys whose CHECKED read throws (a value the
+     * encrypted store cannot decrypt right now — clear the set to "unlock"); [durable] = whether a committed write
+     * of that key is confirmed (the map is updated either way: the process still believes it).
+     */
+    val readErrors = mutableSetOf<String>()
+    var durable: (String) -> Boolean = { true }
+    /** (step-2 T16) The thread every committed write ran on, in order. */
+    val commitThreads: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
 
     fun snapshot(): Map<String, Any?> = (secure.mapKeys { "secure:" + it.key } + plain.mapKeys { "plain:" + it.key })
 
@@ -41,6 +61,30 @@ internal class RecordingStore(override val isSecureAvailable: Boolean = true) : 
     override fun securePutLong(key: String, value: Long) {
         writes += StoreWrite("secure", key, value)
         if (value <= 0L) secure.remove(key) else secure[key] = value
+    }
+    override fun secureRead(key: String): String? {
+        if (!secureOpen) return null // like `Storage` with no open secure tier: reads absent (H9 is the MACHINE's job)
+        if (key in readErrors) throw StorageReadException(key, SecurityException("Could not decrypt value"))
+        return secure[key] as? String
+    }
+    override fun secureReadLong(key: String): Long {
+        if (key in readErrors) throw StorageReadException(key, SecurityException("Could not decrypt value"))
+        return (secure[key] as? Long) ?: 0L
+    }
+    override fun secureCommit(entries: List<Pair<String, Any?>>): Boolean {
+        commitThreads += Thread.currentThread().name
+        if (!secureOpen) return false // `Storage` refuses every secure write with no open tier
+        for ((k, v) in entries) when (v) {
+            null -> securePut(k, null)
+            is Long -> securePutLong(k, v)
+            else -> securePut(k, v as String)
+        }
+        return entries.all { durable(it.first) }
+    }
+    override fun plainCommit(key: String, value: String?): Boolean {
+        commitThreads += Thread.currentThread().name
+        plainPut(key, value)
+        return durable(key)
     }
     override fun plainGet(key: String): String? = plain[key] as? String
     override fun plainPut(key: String, value: String?) {
@@ -100,6 +144,29 @@ internal class RecordingCron : RefreshCron {
     override val isArmed: Boolean get() = tick != null
     override fun arm(tick: suspend () -> Unit) { if (this.tick != null) return; arms++; this.tick = tick }
     override fun disarm() { if (tick != null) disarms++; tick = null }
+}
+
+/**
+ * (ADR-033 rev 3) The machine's `schedule` seam over a fake clock: nothing runs until the test advances time.
+ * [advance] runs every task that falls due, in due order, with the clock set to its due time.
+ */
+internal class FakeScheduler(private val now: () -> Long, private val setNow: (Long) -> Unit) {
+    private data class Task(val due: Long, val seq: Int, val block: suspend () -> Unit)
+    private val tasks = mutableListOf<Task>()
+    private var seq = 0
+    val pending: Int get() = synchronized(tasks) { tasks.size }
+    val dueTimes: List<Long> get() = synchronized(tasks) { tasks.map { it.due } }
+    fun schedule(delayMs: Long, block: suspend () -> Unit) { synchronized(tasks) { tasks += Task(now() + delayMs, seq++, block) } }
+    suspend fun advance(ms: Long) {
+        val target = now() + ms
+        while (true) {
+            val next = synchronized(tasks) { tasks.filter { it.due <= target }.minWithOrNull(compareBy({ it.due }, { it.seq }))?.also { tasks.remove(it) } } ?: break
+            if (next.due > now()) setNow(next.due)
+            next.block()
+        }
+        if (target > now()) setNow(target)
+    }
+    suspend fun runDue() = advance(0)
 }
 
 /** A gate a scripted handler can park on, to interleave two in-flight calls deterministically. */
@@ -181,10 +248,11 @@ internal fun deadRefresh(endReason: String?): Map<String, Any?> =
 
 internal fun okEnvelope(data: Map<String, Any?> = emptyMap()): Map<String, Any?> = mapOf("success" to true, "data" to data)
 
-internal fun heldSlotJson(userId: String, refresh: String, heldAt: Long, project: String? = PROJECT_A, autoRestore: Boolean = true, sid: String? = "sid-$userId", tokenAtHold: String = refresh): String =
+internal fun heldSlotJson(userId: String, refresh: String, heldAt: Long, project: String? = PROJECT_A, autoRestore: Boolean = true, sid: String? = "sid-$userId", tokenAtHold: String = refresh, accessToken: String? = null, origin: String? = null): String =
     JSONObject().apply {
         put("v", 1); put("userId", userId); put("sid", sid ?: JSONObject.NULL); put("refreshToken", refresh)
         put("tokenAtHold", tokenAtHold); put("heldAt", heldAt); put("project", project ?: JSONObject.NULL); put("autoRestore", autoRestore)
+        accessToken?.let { put("accessToken", it) }; origin?.let { put("origin", it) }
     }.toString()
 
 /** Walk up from the module directory to the monorepo root. */
@@ -207,11 +275,21 @@ internal class Rig(
     projectId: String? = null,
     autoRestoreHeldGuest: Boolean = true,
     var now: Long = 1_760_000_000_000L,
+    /** (step-2 T16) where the verbs run; production = Dispatchers.IO (the suite exercises the real switch). */
+    io: kotlin.coroutines.CoroutineContext = kotlinx.coroutines.Dispatchers.IO,
+    /** (s58.415, G3) the configured API origin; `null` = no origin binding (every earlier suite). */
+    origin: String? = null,
+    /** (s58.415, D3) the Block Store seam; `null` = no backup (every earlier suite). */
+    val backup: FakeGuestBackup? = null,
 ) {
+    /** (step-2 T2) `UserManager.isUserUnlocked` — `false` models a locked device (a read failure may then pass). */
+    @Volatile var unlocked = true
     val events = mutableListOf<AuthStateChange>()
     val identityChanges = mutableListOf<String?>()
     val wipes = mutableListOf<AuthWipeEffects>()
     var withheldHooks = 0
+    /** (rev 3) grace retries / the marker's immediate refresh — run only when the test advances. */
+    val scheduler = FakeScheduler({ now }, { now = it })
     /** Fire-and-forget calls run INLINE so a revoke / hold report is visible to the assertion that follows. */
     val backgroundRan = mutableListOf<Unit>()
     val auth: SendoraCloudAuth = SendoraCloudAuth(
@@ -219,13 +297,48 @@ internal class Rig(
         storage = store,
         onIdentityChange = { identityChanges += it },
         onAnonymousWipe = { wipes += it },
-        machine = AuthMachineConfig(projectId = projectId, expectedProjectId = expectedProjectId, autoRestoreHeldGuest = autoRestoreHeldGuest),
+        machine = AuthMachineConfig(projectId = projectId, expectedProjectId = expectedProjectId, autoRestoreHeldGuest = autoRestoreHeldGuest, origin = origin),
         onIdentityWithheld = { withheldHooks++ },
         cron = cron,
         clock = { now },
         background = { block -> kotlinx.coroutines.runBlocking { block() }; backgroundRan += Unit },
         eventSink = { events += it },
+        sleep = { now += it },
+        schedule = { ms, block -> scheduler.schedule(ms, block) },
+        io = io,
+        deviceUnlocked = { unlocked },
+        backup = backup,
     )
     val eventNames get() = events.map { it.event }
     fun writesSince(mark: Int) = store.writes.drop(mark)
+}
+
+/**
+ * (s58.415, D3) The Google Block Store seam as a map. [failReads] / [failWrites] model a device without Play services
+ * (or a timeout): the call returns `null` / `false`, never throws — the machine must carry on regardless.
+ */
+internal class FakeGuestBackup : com.sendoracloud.sdk.internal.GuestBackupStore {
+    val entries = linkedMapOf<String, ByteArray>()
+    var failReads = false
+    var failWrites = false
+    var reads = 0
+    val log = mutableListOf<String>()
+    fun json(key: String): JSONObject? = entries[key]?.let { JSONObject(String(it, Charsets.UTF_8)) }
+    fun seed(key: String, json: JSONObject) { entries[key] = json.toString().toByteArray(Charsets.UTF_8) }
+    override suspend fun write(key: String, bytes: ByteArray): Boolean {
+        log += "write:$key"
+        if (failWrites) return false
+        check(bytes.size <= 4096) { "Block Store entries are at most 4 KB (${bytes.size})" }
+        entries[key] = bytes; return true
+    }
+    override suspend fun read(keys: List<String>): Map<String, ByteArray>? {
+        reads++; log += "read"
+        if (failReads) return null
+        return keys.mapNotNull { k -> entries[k]?.let { k to it } }.toMap()
+    }
+    override suspend fun delete(keys: List<String>): Boolean {
+        log += "delete:" + keys.joinToString(",")
+        if (failWrites) return false
+        keys.forEach { entries.remove(it) }; return true
+    }
 }

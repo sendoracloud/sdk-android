@@ -6,10 +6,17 @@ import com.sendoracloud.sdk.internal.AuthMachineSets
 import com.sendoracloud.sdk.internal.AuthRecord
 import com.sendoracloud.sdk.internal.AuthStore
 import com.sendoracloud.sdk.internal.AuthTransport
+import com.sendoracloud.sdk.internal.GuestBackupStore
+import com.sendoracloud.sdk.internal.RecoveredSecureStore
+import com.sendoracloud.sdk.internal.unknownOccupant
 import com.sendoracloud.sdk.internal.HeldGuest
 import com.sendoracloud.sdk.internal.HeldSlot
+import com.sendoracloud.sdk.internal.PROJECT_CLAIM
 import com.sendoracloud.sdk.internal.KnownDeviceTokens
 import com.sendoracloud.sdk.internal.ProjectVerdict
+import com.sendoracloud.sdk.internal.QuarantineSlot
+import com.sendoracloud.sdk.internal.QuarantinedGuest
+import com.sendoracloud.sdk.internal.StorageReadException
 import com.sendoracloud.sdk.internal.RefreshCron
 import com.sendoracloud.sdk.internal.SendoraCloudLogger
 import com.sendoracloud.sdk.internal.decodeJwtPayload
@@ -19,6 +26,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -26,10 +34,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.security.SecureRandom
+import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Auth Service surface for the Android SDK — ADR-033 wave 1 (4.26.0): "One
@@ -181,7 +192,12 @@ enum class SendoraCloudAuthErrorKind {
                 // ADR-033 project guard + held-guest preconditions — client-side,
                 // not retryable, the app must act (discard / restore / re-init).
                 "SESSION_WITHHELD", "PROJECT_MISMATCH", "HELD_GUEST_LIMIT",
-                "HELD_GUEST_PROJECT_MISMATCH", "AMBIGUOUS_HELD_GUEST" -> return CONFIG
+                "HELD_GUEST_PROJECT_MISMATCH", "AMBIGUOUS_HELD_GUEST",
+                // s58.415 (G5): a slot verb named the CURRENT user — nothing sent.
+                "SLOT_IS_CURRENT" -> return CONFIG
+                // ADR-033 rev 3 §3.8 (`AUTH_DURABILITY_CODES`) — both RETRYABLE.
+                "STORAGE_UNAVAILABLE" -> return NETWORK
+                "QUARANTINE_UNRECOVERABLE" -> return SERVER
                 "UNAUTHORIZED", "INVALID_CREDENTIALS", "INVALID_REFRESH_TOKEN",
                 "EMAIL_OTP_INVALID", "MAGIC_LINK_INVALID", "PASSKEY_RP_MISMATCH",
                 "NOT_SIGNED_IN" -> return INVALID_CREDENTIAL
@@ -286,13 +302,19 @@ sealed class SendoraCloudAuthError(
     /** Two or more guests are held and the verb was called without an `id`. Nothing mutated. */
     class AmbiguousHeldGuest(message: String) :
         SendoraCloudAuthError(message, SendoraCloudAuthErrorKind.CONFIG, "AMBIGUOUS_HELD_GUEST")
-    /** The held guest was presented and the server reported it gone (`endReason` deleted|revoked|expired). Slot released. */
+    /**
+     * The held guest was presented and the server CONFIRMED it gone (`endReason` `deleted` — s58.415: the only verdict
+     * that releases a guest's token; it was deleted|revoked|expired before). Slot released.
+     * `code` is `HELD_GUEST_GONE` (step-2 T17 — it was lowercase `held_guest_gone` through 4.32, unlike RN / web / iOS).
+     */
     class HeldGuestGone(message: String, val endReason: String?) :
-        SendoraCloudAuthError(message, SendoraCloudAuthErrorKind.INVALID_CREDENTIAL, "held_guest_gone")
+        SendoraCloudAuthError(message, SendoraCloudAuthErrorKind.INVALID_CREDENTIAL, "HELD_GUEST_GONE")
     /**
      * The held guest's token was refused with a verdict that does NOT prove the
-     * guest is gone (`reuse`, or no `endReason` at all — an older backend). The
-     * slot is KEPT; retry later (the 60 s rotation grace may clear a reuse).
+     * guest is gone (anything but `deleted`). Since s58.415 the token is MOVED to a
+     * quarantine slot ([SendoraCloudAuth.getQuarantinedGuests] /
+     * [SendoraCloudAuth.recoverQuarantinedGuest]); with the quarantine full it stays
+     * in its held slot with `autoRestore = false`. Never thrown away; retry later.
      */
     class RestoreFailed(message: String, val endReason: String?) :
         SendoraCloudAuthError(message, SendoraCloudAuthErrorKind.SERVER, "restore_failed")
@@ -459,9 +481,17 @@ sealed class AuthStateChange {
     data class DeletionCancelled(val user: SendoraCloudAuthUser?) : AuthStateChange() {
         override val event: String get() = "deletion_cancelled"
     }
-    /** The settled boot state, exactly once per subscriber — INCLUDING `SIGNED_OUT`, `UNKNOWN` and `WITHHELD`. */
+    /**
+     * The settled boot state, exactly once per subscriber — INCLUDING `SIGNED_OUT`, `UNKNOWN` and `WITHHELD`.
+     * [storageUnavailable] (rev 3, INV-17) ⇔ `UNKNOWN` because a storage READ is failing (a value the encrypted
+     * store cannot decrypt right now): the session is NOT gone — do not mint; it is re-read when the device
+     * unlocks / the app returns to the foreground / the next session verb runs. (A body property, not a
+     * constructor parameter, so every 4.26.0 constructor / `copy` signature is unchanged.)
+     */
     data class Initial(val status: AuthStatus, val user: SendoraCloudAuthUser?, val withheld: WithheldInfo? = null) : AuthStateChange() {
         override val event: String get() = "initial"
+        var storageUnavailable: Boolean = false
+            internal set
     }
     /** Same `sub`, a different user object (a link, an unlink, a refresh that changed the user, a claim). Never a `SignedIn`. */
     data class UserUpdated(val user: SendoraCloudAuthUser, val cause: AuthUserUpdatedCause) : AuthStateChange() {
@@ -480,6 +510,17 @@ sealed class AuthStateChange {
         override val event: String get() = "session_withheld"
         val reason: String get() = "project_mismatch"
     }
+    /**
+     * (ADR-033 rev 3; s58.415 G1) A guest's token came back dead with any verdict but a server-CONFIRMED `deleted`
+     * (`reuse`, `revoked`, `expired`, `unknown`, or none — reported as `"unknown"` here): it was moved to a quarantine
+     * slot (never auto-restored) instead of being thrown away. For the CURRENT guest it is followed by
+     * `SignedOut(SESSION_EXPIRED, endReason)`; for a held guest by `GuestReleased(DEAD, endReason)`. An occupant the SDK
+     * could not determine is named `unknown:<16 hex>`. [SendoraCloudAuth.recoverQuarantinedGuest] /
+     * [SendoraCloudAuth.discardQuarantinedGuest].
+     */
+    data class GuestQuarantined(val userId: String, val endReason: String = "reuse") : AuthStateChange() {
+        override val event: String get() = "guest_quarantined"
+    }
 }
 
 /** What the parent SDK must do when the auth slot is cleared (the `onAnonymousWipe` effect sink, one column of the commit table). */
@@ -497,6 +538,11 @@ internal data class AuthMachineConfig(
     val projectId: String? = null,
     val expectedProjectId: String? = null,
     val autoRestoreHeldGuest: Boolean = true,
+    /**
+     * (s58.415, G3) The configured API base URL's origin ([com.sendoracloud.sdk.internal.apiOrigin]). Stamped on the
+     * session record and every slot; a stored token of another origin is never sent here. `null` = no binding (tests).
+     */
+    val origin: String? = null,
 )
 
 class SendoraCloudAuth internal constructor(
@@ -513,6 +559,27 @@ class SendoraCloudAuth internal constructor(
     background: ((suspend () -> Unit) -> Unit)? = null,
     /** Test seam: every emission, synchronously, in order — the listener fan-out stays asynchronous. */
     private val eventSink: ((AuthStateChange) -> Unit)? = null,
+    /** (rev 3) Test seam: the wait between STORAGE_UNAVAILABLE re-reads (production: `delay`). */
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
+    /** (rev 3) Test seam: run the block after `delayMs` (the INV-16 grace retries, the marker's immediate refresh). */
+    schedule: ((Long, suspend () -> Unit) -> Unit)? = null,
+    /**
+     * (rev 3, step-2 T16) Where every public verb runs — its synchronous `commit()` writes included. Production: the IO
+     * dispatcher, so an app calling `getAccessToken()` / `signOut()` from `lifecycleScope` (Main) never fsyncs on the
+     * main thread (StrictMode `DiskWriteViolation`, jank → ANR on slow eMMC).
+     */
+    private val io: CoroutineContext = Dispatchers.IO,
+    /**
+     * (rev 3, step-2 T2) Is the device's user unlocked right now (`UserManager.isUserUnlocked`)? A read that keeps
+     * failing for the whole `STORAGE_UNAVAILABLE_QUEUE_MS` window while this is true is PERMANENT (an
+     * EncryptedSharedPreferences per-value decrypt failure is deterministic: same bytes, same in-memory keyset).
+     */
+    private val deviceUnlocked: () -> Boolean = { true },
+    /**
+     * (s58.415, D3) Where a GUEST's session (and the held / quarantined guests) is backed up — Google Block Store in
+     * production, a fake in the JVM suites; `null` = no backup. Best effort: it never blocks or fails an auth verb.
+     */
+    private val backup: GuestBackupStore? = null,
 ) {
     // ─── the ONE slot (§3.2) ────────────────────────────────────────────────
     private sealed class AuthSlot {
@@ -520,8 +587,8 @@ class SendoraCloudAuth internal constructor(
         data class Session(val record: AuthRecord) : AuthSlot()
         /** LIMBO_A / unreadable claim: a refresh token is on disk, the identity is not settled. */
         data class Limbo(val refreshToken: String, val accessToken: String?, val expiresAt: Long, val user: SendoraCloudAuthUser?) : AuthSlot()
-        /** A stored session refused by the project guard — in memory only, never persisted (§3.2). */
-        data class Withheld(val refreshToken: String, val accessToken: String?, val expiresAt: Long, val info: WithheldInfo) : AuthSlot()
+        /** A stored session refused by the project guard (or, s58.415, its origin) — in memory only, never persisted (§3.2). */
+        data class Withheld(val refreshToken: String, val accessToken: String?, val expiresAt: Long, val info: WithheldInfo, val origin: String? = null) : AuthSlot()
     }
 
     @Volatile private var slot: AuthSlot = AuthSlot.Empty
@@ -575,6 +642,57 @@ class SendoraCloudAuth internal constructor(
     private val background: (suspend () -> Unit) -> Unit = background ?: { block -> scope.launch { runCatching { block() } } }
     /** Ordered fan-out: a channel consumed by ONE coroutine, so listeners see events in emission order. */
     private val emissions = Channel<Pair<AuthStateChange, List<(AuthStateChange) -> Unit>>>(Channel.UNLIMITED)
+    private val schedule: (Long, suspend () -> Unit) -> Unit = schedule ?: { ms, block -> scope.launch { delay(ms); runCatching { block() } } }
+
+    // ─── ADR-033 rev 3 §3.8 durability state (declared BEFORE `init`: hydrate reads it) ──────────
+    /** The Q quarantine slots, in storage order; `null` = free; `parsed == null` = RESERVED (unreadable / unparseable). */
+    private val quarantineSlots: Array<QuarantineSlot?> = arrayOfNulls(AuthKeys.QUARANTINE_SLOT_KEYS.size)
+    /** INV-17: a session key's READ is failing — `status()` is UNKNOWN, nothing is written or removed, nothing minted. */
+    @Volatile private var storageUnavailable = false
+    /** INV-16: a rotated pair is installed in memory but its write has not confirmed; the marker stays on disk. */
+    @Volatile private var pendingCommit = false
+    /** INV-16 (C): the grace-retry schedule of one refresh ATTEMPT of `sent` (step-2 T1: a new attempt starts a new one). */
+    private class GraceRetry(val sent: String, val firstAt: Long) { @Volatile var armed = false }
+    @Volatile private var graceRetry: GraceRetry? = null
+    private val hydrateLock = Any()
+    /** (step-2 T9) `signOut()` was called while a session read was failing: executed once storage is readable. */
+    @Volatile private var deferredSignOut = false
+    /**
+     * (step-2 T2) Slot keys given up as permanently unreadable: hydrate reads them as ABSENT, and their bytes are
+     * never removed by the SDK (a clear skips them) — only a new session's write replaces them.
+     */
+    private val permanentlyUnreadable: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    /**
+     * (s58.415, Batch C2 — Codex #3) Keys given up as unreadable that NOTHING may be written over: ten seconds of failed
+     * reads on an unlocked device do not prove the bytes are not a guest's only credential. Every session-installing verb
+     * re-reads them first ([guardGivenUpKeys]); only a re-read that succeeds (→ re-hydrate) or an EXPLICIT `signOut()`
+     * (the user authorised replacing that session) lifts the guard.
+     */
+    private val overwriteGuard: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    /** (step-2 T2) The slot keys whose read failed at the last hydrate. */
+    @Volatile private var sessionReadErrors: Set<String> = emptySet()
+    /**
+     * (step-2, review M7) Back-off of the CURRENT session's refresh after a transient failure (1, 2, 4 … 30 s, never
+     * shorter than the server's wait): an app-triggered refresh inside it sends nothing. The scheduled grace retries
+     * are exempt (they ARE the schedule). Reset by any answer that settles the token.
+     */
+    @Volatile private var refreshFailureCount = 0
+    @Volatile private var refreshCooldownUntil = 0L
+    /** (step-2 T8) Held / quarantine slots whose rotated token is in memory but not confirmed on disk — re-written, never re-rotated. */
+    private val pendingHeldWrites: MutableSet<Int> = java.util.Collections.synchronizedSet(mutableSetOf())
+    private val pendingQuarantineWrites: MutableSet<Int> = java.util.Collections.synchronizedSet(mutableSetOf())
+
+    // ─── s58.415 zero guest-loss state (declared BEFORE `init`: hydrate reads it) ──────────
+    /** (G6) A minted session's write did not confirm: its mint key is cleared when the pending commit lands. */
+    @Volatile private var mintKeyClearPending = false
+    /** (D3) Hydrate found no local session and the Block Store backup has not been read yet: NOTHING is written to it. */
+    @Volatile private var backupRestorePending = false
+    /** (D3) The backup was read (and its guests imported) in this process. */
+    @Volatile private var backupReconciled = false
+    /** (D3) A backup sync is scheduled (coalesces bursts of commits into one write). */
+    private val backupScheduled = AtomicBoolean(false)
+    /** (D3) Serialises the syncs: whichever runs last snapshots the latest state. */
+    private val backupMutex = Mutex()
 
     init {
         scope.launch {
@@ -594,6 +712,8 @@ class SendoraCloudAuth internal constructor(
      */
     fun status(): AuthStatus {
         if (!hydrated) return AuthStatus.UNKNOWN
+        // rev 3, INV-17: an unreadable store is UNKNOWN (never SIGNED_OUT — the session may be right there).
+        if (storageUnavailable) return AuthStatus.UNKNOWN
         return when (val s = slot) {
             AuthSlot.Empty -> AuthStatus.SIGNED_OUT
             is AuthSlot.Limbo -> AuthStatus.UNKNOWN
@@ -632,9 +752,13 @@ class SendoraCloudAuth internal constructor(
         else -> null
     }
 
-    /** Every held guest on this device, newest first, tokens never exposed. Best-effort (§3.2). */
+    /**
+     * Every held guest on this device, newest first, tokens never exposed. Best-effort (§3.2). (s58.415, G5 / G3) Never
+     * the CURRENT user, never a slot of another API origin (reserved — it is never presented here).
+     */
     fun heldGuests(): List<HeldGuestSummary> =
         heldSlots.mapNotNull { it?.parsed }
+            .filter { it.userId != currentUser?.id && originMatches(it.origin) }
             .sortedByDescending { it.heldAt }
             .map { HeldGuestSummary(it.userId, it.heldAt, it.autoRestore, it.project) }
 
@@ -652,6 +776,17 @@ class SendoraCloudAuth internal constructor(
 
     /** Lockstep spelling of [withheld] (`getWithheld()`). */
     fun getWithheld(): WithheldInfo? = withheld()
+
+    /**
+     * (ADR-033 rev 3 §3.8) Guests whose CURRENT session came back `reuse`: their refresh token was spent and the
+     * successor never reached this device. Newest first; tokens never exposed. They are never auto-restored and
+     * never refreshed in the background — [recoverQuarantinedGuest] / [discardQuarantinedGuest] reach them.
+     */
+    fun getQuarantinedGuests(): List<QuarantinedGuestSummary> =
+        quarantineSlots.mapNotNull { it?.parsed }
+            .filter { it.userId != currentUser?.id && originMatches(it.origin) }
+            .sortedByDescending { it.quarantinedAt }
+            .map { QuarantinedGuestSummary(it.userId, it.quarantinedAt, it.project) }
 
     // ─── access token (two-deadline guard, s58.281 — unchanged) ────────────
 
@@ -848,7 +983,8 @@ class SendoraCloudAuth internal constructor(
         authStateListeners[key] = listener
         if (hydrated) {
             val user = currentUser
-            runCatching { listener(AuthStateChange.Initial(status(), user, withheld())) }
+            val initial = AuthStateChange.Initial(status(), user, withheld()).also { it.storageUnavailable = storageUnavailable }
+            runCatching { listener(initial) }
             user?.let { runCatching { listener(AuthStateChange.SignedIn(it)) } }
         }
         return { authStateListeners.remove(key) }
@@ -901,7 +1037,7 @@ class SendoraCloudAuth internal constructor(
         metadata: Map<String, Any>? = null,
         forceNew: Boolean = false,
     ): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable(
@@ -913,6 +1049,10 @@ class SendoraCloudAuth internal constructor(
             if (!forceNew && existing != null) {
                 return@serialize Result.success(existing)
             }
+            // (s58.415, D3) A fresh install / new phone: read the Block Store backup BEFORE any mint — a guest found there
+            // lands in a held slot and the auto-restore below brings it back (refresh first; a cloned token's `reuse`
+            // quarantines it, never destroys it). Best effort: a failed read never blocks the mint.
+            reconcileBackupIfPending()
             when (status()) {
                 AuthStatus.UNKNOWN -> Result.failure(SendoraCloudAuthError.Network("Session state is unknown — the stored session could not be refreshed"))
                 AuthStatus.ANONYMOUS, AuthStatus.IDENTIFIED -> {
@@ -960,7 +1100,16 @@ class SendoraCloudAuth internal constructor(
     /** `POST /anonymous` (+ B10 `mintKey`) → ProjectGuard on the response → install (`SignedIn(MINT)`). */
     private suspend fun mintFresh(name: String?, metadata: Map<String, Any>?, holdCurrentGuest: Boolean): Result<SendoraCloudAuthUser> =
         identityAttempt { expect ->
-            val mintKey = storage.plainGet(AuthKeys.MINT_KEY) ?: newMintKey().also { commit(AuthTx.MintKey(it)) }
+            // (s58.415, G6 / Android R5) The mint key is this attempt's only durable handle on the guest the server is about
+            // to create: it is written and CONFIRMED before `/anonymous`, or nothing is minted.
+            val mintKey = storage.plainGet(AuthKeys.MINT_KEY) ?: newMintKey().also {
+                if (!commit(AuthTx.MintKey(it))) {
+                    // SharedPreferences keeps a failed commit's value in MEMORY: drop it, so the next attempt never mistakes
+                    // an unconfirmed key for a durable one.
+                    storage.plainCommit(AuthKeys.MINT_KEY, null)
+                    return@identityAttempt Result.failure(storageUnavailableError())
+                }
+            }
             val body = mutableMapOf<String, Any?>("mintKey" to mintKey)
             name?.let { body["name"] = it }
             metadata?.let { body["metadata"] = it }
@@ -1015,7 +1164,7 @@ class SendoraCloudAuth internal constructor(
      * account (the context lives in the result, never in a nullable field).
      */
     suspend fun signInWithMfaSupport(email: String, password: String): Result<SignInOutcome> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences unavailable"))
@@ -1160,7 +1309,7 @@ class SendoraCloudAuth internal constructor(
      * the challenge; `verify(code)` completes it.
      */
     suspend fun signInWith(credential: Credential): Result<SignInResult> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences unavailable"))
@@ -1183,7 +1332,7 @@ class SendoraCloudAuth internal constructor(
      * [signInWith]); queued in `UNKNOWN`; rejects `SESSION_WITHHELD`.
      */
     suspend fun link(credential: Credential): Result<LinkResult> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             rejectIfWithheld()?.let { return@serialize Result.failure(it) }
             val req = linkRequest(credential)
@@ -1215,7 +1364,7 @@ class SendoraCloudAuth internal constructor(
         name: String? = null,
         metadata: Map<String, Any>? = null,
     ): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable(
@@ -1293,7 +1442,7 @@ class SendoraCloudAuth internal constructor(
 
     /** The `link*()` legacy wrappers: typed outcomes become the shipped error classes. */
     private suspend fun legacyLink(credential: Credential): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             rejectIfWithheld()?.let { return@serialize Result.failure(it) }
             if (status() == AuthStatus.SIGNED_OUT) {
@@ -1317,7 +1466,7 @@ class SendoraCloudAuth internal constructor(
         link: Boolean,
         onCredentialInUse: CredentialCollisionPolicy?,
     ): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences unavailable"))
@@ -1400,7 +1549,7 @@ class SendoraCloudAuth internal constructor(
 
     /** Legacy `Result<User>` wrapper over a plain switch (queued in UNKNOWN, rejected in WITHHELD). */
     private suspend fun switchWithLegacyResult(path: String, body: Map<String, Any?>): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             if (!storage.isSecureAvailable) {
                 return@serialize Result.failure(SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences unavailable"))
@@ -1688,12 +1837,12 @@ class SendoraCloudAuth internal constructor(
      * handles to either). The slot's `project` recorded at hold must be this
      * build's project ([SendoraCloudAuthError.HeldGuestProjectMismatch], no
      * network); a guest the server reports gone is released and fails
-     * `held_guest_gone`. Emits `SignedIn(cause = RESTORE)` then
+     * `HELD_GUEST_GONE`. Emits `SignedIn(cause = RESTORE)` then
      * `GuestReleased(RESTORED)`; re-register push on it. Queued in `UNKNOWN`;
      * rejects `SESSION_WITHHELD`.
      */
     suspend fun restoreHeldGuest(id: String? = null): Result<SendoraCloudAuthUser> {
-        awaitSettledIfUnknown()
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
         return serialize {
             rejectIfWithheld()?.let { return@serialize Result.failure(it) }
             val index = resolveHeldIndex(id).getOrElse { return@serialize Result.failure(it) }
@@ -1776,7 +1925,7 @@ class SendoraCloudAuth internal constructor(
         ) ?: return Result.failure(SendoraCloudAuthError.Network("discardHeldGuest failed (network error)"))
         val err = parseError(response)
         if (err != null && err.status != 404) return Result.failure(err)
-        commit(AuthTx.Release(index, GuestReleasedReason.DISCARDED, endReason = null))
+        commit(AuthTx.Release(index, guest.userId, GuestReleasedReason.DISCARDED, endReason = null, heldAt = guest.heldAt))
         return Result.success(Unit)
     }
 
@@ -1793,7 +1942,12 @@ class SendoraCloudAuth internal constructor(
             return@serialize Result.failure(SendoraCloudAuthError.Unauthorized("merge() requires an identified session"))
         }
         val index = heldSlots.indexOfFirst { it?.parsed?.let { g -> g.refreshToken == anonRefreshToken || g.tokenAtHold == anonRefreshToken } == true }
-        if (index >= 0) return@serialize claimSlot(index)
+        if (index >= 0) {
+            val g = heldSlots[index]!!.parsed!!
+            if (g.userId == currentUser?.id) return@serialize Result.failure(slotIsCurrentError())
+            if (!originMatches(g.origin)) return@serialize Result.failure(SendoraCloudAuthError.Unknown("No held guest with this token", code = "HELD_GUEST_NOT_FOUND"))
+            return@serialize claimSlot(index)
+        }
         identityAttempt { expect -> mergeRaw(anonRefreshToken, expect) }
     }
 
@@ -1803,32 +1957,114 @@ class SendoraCloudAuth internal constructor(
 
     /**
      * Sign out — local-first (the one deliberate exception to proposal-then-CAS:
-     * the user is logged out on device even if the revoke request hangs), then
-     * a fire-and-forget `/token/revoke`. KEEPS held guests (a guest's refresh
-     * token is its only credential — stranding it would be deletion by
-     * assumption), keeps the event queue, rotates the analytics anonymous id.
-     * In `WITHHELD` this is [discardWithheld]. Emits `SignedOut(USER)` when a
+     * the user is logged out on device even if the revoke request hangs). KEEPS
+     * held guests, keeps the event queue, rotates the analytics anonymous id. In
+     * `WITHHELD` this is [discardWithheld]. Emits `SignedOut(USER)` when a
      * session was cleared; nothing when there was none.
+     *
+     * ⚠ (ADR-033 rev 3, operator decision C, 2026-10-26) **A guest signs out
+     * exactly like an account**: its token is dropped from this device (local
+     * clear + fire-and-forget `/token/revoke`) and the server account is left
+     * alone — there is no way back in to it, the industry standard (Firebase,
+     * Supabase). Offer a link (`signUp` / `link*`) before you let a guest sign
+     * out. A guest REPLACED by a sign-in is still held (that is the accidental
+     * path). Use `signOut(discardGuest = true)` to also erase the guest
+     * server-side.
+     *
+     * While the device's storage cannot be read (`status()` `UNKNOWN`,
+     * `Initial.storageUnavailable`) the call deletes nothing and returns; the
+     * sign-out runs once the storage is readable (step-2 T9). **This overload
+     * never throws** (4.32 call sites — `lifecycleScope.launch { auth.signOut();
+     * goToLogin() }` — must not crash).
      */
-    suspend fun signOut() = guardedValue {
+    suspend fun signOut(): Any = try {
+        signOutImpl(discardGuest = false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        // Nothing a plain sign-out does can fail in a way the caller could act on (the clear is local, the revoke is
+        // fire-and-forget); report it and never crash the app (step-2, review M6).
+        SendoraCloudLogger.error("signOut() failed", t)
+        Unit
+    }
+
+    /**
+     * [signOut] with the explicit destruction option (ADR-033 rev 3; INV-8):
+     * with [discardGuest] a GUEST is erased server-side (`POST /guest/discard`
+     * with its own token — data, credentials, row; a 404 means it was already
+     * gone) and then the session clears. A refused discard still clears locally
+     * (and revokes the token), then throws the error. Over an identified
+     * session the flag changes nothing. A separate overload, so the 4.26.0
+     * `signOut()` keeps its JVM signature. `signOut(discardGuest = false)` is
+     * the plain [signOut] and never throws. With `true` while the storage
+     * cannot be read it throws `STORAGE_UNAVAILABLE` (retryable) and changes
+     * nothing — an erasure is never deferred silently.
+     */
+    suspend fun signOut(discardGuest: Boolean) {
+        if (discardGuest) signOutImpl(discardGuest = true) else signOut()
+    }
+
+    private suspend fun signOutImpl(discardGuest: Boolean): Any = guardedValue {
         mutex.withLock {
+            // INV-17 / step-2 T9: never clear over a store we cannot read — the bytes on disk are unknown. A plain
+            // sign-out is DEFERRED (run once the store reads, [runDeferredSignOut]); nothing is deleted, nothing thrown.
+            if (storageUnavailable && !recoverStorage()) {
+                if (discardGuest) throw storageUnavailableError()
+                deferredSignOut = true
+                return@withLock Unit
+            }
+            deferredSignOut = false
+            // (s58.415, Batch C2) an explicit sign-out authorises replacing a session whose keys were given up as unreadable.
+            overwriteGuard.clear()
+            val effects = AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true)
+            // (s58.415, D3) An explicit sign-out removes the Block Store copy of the current guest — and until that removal
+            // is confirmed, a fresh install never restores it (it would resurrect a session the user left).
+            if (slot is AuthSlot.Session || slot is AuthSlot.Limbo) markBackupClearPending()
             when (val s = slot) {
-                is AuthSlot.Withheld -> discardWithheldLocked(s)
-                is AuthSlot.Session -> commit(AuthTx.Clear(
+                // (s58.415, G4) an anonymous withheld session is MOVED to a held slot, never revoked; HELD_GUEST_LIMIT → thrown
+                // (the plain signOut() logs it and returns — it never throws).
+                is AuthSlot.Withheld -> discardWithheldLocked(s).getOrThrow()
+                is AuthSlot.Session -> if (discardGuest && s.record.user.isAnonymous) {
+                    discardGuestAndClear(s.record.refreshToken, effects)
+                } else commit(AuthTx.Clear(
                     reason = AuthSignedOutReason.USER, expectRefresh = null, revokeToken = s.record.refreshToken,
-                    effects = AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true),
-                    stampHeldNoAutoRestore = false,
+                    effects = effects, stampHeldNoAutoRestore = false,
                 ))
-                is AuthSlot.Limbo -> commit(AuthTx.Clear(
+                // `sign_out.deferred_unreadable` (LIMBO_A — a readable token, no readable user): clear + revoke.
+                is AuthSlot.Limbo -> if (discardGuest && limboIsGuest(s)) {
+                    discardGuestAndClear(s.refreshToken, effects)
+                } else commit(AuthTx.Clear(
                     reason = AuthSignedOutReason.USER, expectRefresh = null, revokeToken = s.refreshToken,
-                    effects = AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true),
-                    stampHeldNoAutoRestore = false,
+                    effects = effects, stampHeldNoAutoRestore = false,
                 ))
                 // Nothing to clear and nothing to report (INV-7); the shared-device
                 // anon-id rotation an explicit sign-out always performed is kept.
-                AuthSlot.Empty -> onAnonymousWipe(AuthWipeEffects(rotateDeviceId = true, clearQueue = false, clearUserId = true))
+                AuthSlot.Empty -> onAnonymousWipe(effects)
             }
         }
+    }
+
+    /** `sign_out.discard_guest` (rev 3). Runs under `mutex`. */
+    private suspend fun discardGuestAndClear(refresh: String, effects: AuthWipeEffects): Boolean {
+        val response = client.post("/auth-service/guest/discard", mapOf("refreshToken" to refresh))
+        val failure = if (response == null) SendoraCloudAuthError.Network("discard failed (network error)")
+        else parseError(response)?.takeIf { it.status != 404 }
+        // Erased → nothing to revoke. Refused → the guest still exists: clear locally, revoke, then report.
+        commit(AuthTx.Clear(
+            reason = AuthSignedOutReason.USER, expectRefresh = refresh, revokeToken = if (failure == null) null else refresh,
+            effects = effects, stampHeldNoAutoRestore = false,
+        ))
+        failure?.let { throw it }
+        return true
+    }
+
+    /**
+     * (step-2 T9) A plain sign-out requested while storage was unreadable — run it now that the session can be read.
+     * Scheduled (never inline): [recoverStorage] can be reached under `mutex`.
+     */
+    private fun runDeferredSignOut() {
+        if (!deferredSignOut || storageUnavailable) return
+        schedule(0L) { if (deferredSignOut) signOut() }
     }
 
     /**
@@ -1884,6 +2120,7 @@ class SendoraCloudAuth internal constructor(
         // 4.28.0: the deleted account's known-device token is useless now — forget
         // THAT entry only (other accounts on this device keep theirs).
         currentUser?.email?.let { commit(AuthTx.ForgetKnownDevice(it)) }
+        markBackupClearPending()
         commit(AuthTx.Clear(
             reason = AuthSignedOutReason.ACCOUNT_DELETED, expectRefresh = sentRefresh, revokeToken = null,
             effects = AuthWipeEffects(rotateDeviceId = true, clearQueue = true, clearUserId = true),
@@ -1893,6 +2130,8 @@ class SendoraCloudAuth internal constructor(
         if (alsoDiscardHeldGuests) {
             for (index in heldSlots.indices) {
                 val guest = heldSlots[index]?.parsed ?: continue
+                // (s58.415, G3) a slot of another API origin is never presented here — kept, reported as not discarded.
+                if (!originMatches(guest.origin)) { failures += guest.userId; continue }
                 discardSlot(index).onFailure { failures += guest.userId }
             }
         }
@@ -1906,22 +2145,50 @@ class SendoraCloudAuth internal constructor(
     }
 
     /**
-     * Leave `WITHHELD`: clear exactly the stored session's keys (the withheld
-     * tokens, a `/token/revoke` fire-and-forget like `signOut()`), LOCAL ONLY —
-     * never a server delete, never `/guest/discard`. Held guests, the event
-     * queue and the analytics `user_id` are kept. Emits `SignedOut(USER)`.
-     * Resolves `false` and does nothing when `status() != WITHHELD`.
+     * Leave `WITHHELD`, LOCAL ONLY — never a server delete, never `/guest/discard`. Held guests, the event queue and
+     * the analytics `user_id` are kept. Emits `SignedOut(USER)`. Resolves `false` and does nothing when
+     * `status() != WITHHELD`.
+     *
+     * ⚠ (s58.415, zero guest-loss G4) An ANONYMOUS withheld session — another project's or another API origin's guest —
+     * is MOVED to a held slot (`autoRestore = false`, its project and origin; confirmed on disk) and NEVER revoked: it is
+     * kept for the build it belongs to. No free held slot → stays `WITHHELD` and fails [SendoraCloudAuthError.HeldGuestLimit];
+     * a hold that does not reach the disk fails `STORAGE_UNAVAILABLE`. An IDENTIFIED withheld session is cleared and its
+     * token revoked fire-and-forget, as before (the account still has its credential).
      */
     suspend fun discardWithheld(): Result<Boolean> = serialize {
         val s = slot as? AuthSlot.Withheld ?: return@serialize Result.success(false)
-        Result.success(discardWithheldLocked(s))
+        discardWithheldLocked(s)
     }
 
-    private suspend fun discardWithheldLocked(s: AuthSlot.Withheld): Boolean = commit(AuthTx.Clear(
-        reason = AuthSignedOutReason.USER, expectRefresh = s.refreshToken, revokeToken = s.refreshToken,
-        effects = AuthWipeEffects(rotateDeviceId = false, clearQueue = false, clearUserId = false),
-        stampHeldNoAutoRestore = false,
-    ))
+    private suspend fun discardWithheldLocked(s: AuthSlot.Withheld): Result<Boolean> {
+        val effects = AuthWipeEffects(rotateDeviceId = false, clearQueue = false, clearUserId = false)
+        if (!s.info.isAnonymous) {
+            return Result.success(commit(AuthTx.Clear(
+                reason = AuthSignedOutReason.USER, expectRefresh = s.refreshToken, revokeToken = s.refreshToken,
+                effects = effects, stampHeldNoAutoRestore = false,
+            )))
+        }
+        val free = freeHeldIndex() ?: return Result.failure(heldLimitError())
+        val claims = decodeJwtPayload(s.accessToken)
+        val held = HeldGuest(
+            userId = s.info.userId.ifEmpty { claims?.optString("sub", "")?.takeIf { it.isNotEmpty() } ?: unknownOccupant(s.refreshToken) },
+            sid = claims?.optString("sid", "")?.takeIf { it.isNotEmpty() },
+            refreshToken = s.refreshToken, tokenAtHold = s.refreshToken, heldAt = nextHeldAt(),
+            project = s.info.actualProjectId, autoRestore = false,
+            accessToken = s.accessToken, origin = s.origin ?: machine.origin,
+        )
+        if (!writeHeld(free, held)) {
+            heldSlots[free] = null
+            storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[free] to null))
+            return Result.failure(storageUnavailableError())
+        }
+        // (s58.415, C5) the move is a hold: `guest_held{userId}` before `signed_out{user}`.
+        emitAuthState(AuthStateChange.GuestHeld(held.userId, heldCount()))
+        return Result.success(commit(AuthTx.Clear(
+            reason = AuthSignedOutReason.USER, expectRefresh = s.refreshToken, revokeToken = null,
+            effects = effects, stampHeldNoAutoRestore = false,
+        )))
+    }
 
     /**
      * The machine's RESET transaction (fixture row `reset.keeps_held`): the
@@ -1939,19 +2206,168 @@ class SendoraCloudAuth internal constructor(
     internal suspend fun resetSession(includeHeldGuests: Boolean) {
         mutex.withLock {
             val effects = AuthWipeEffects(rotateDeviceId = true, clearQueue = true, clearUserId = true)
+            // Decision C (2026-10-26): the sign-out row — a guest's token is dropped like an account's (clear + revoke).
             when (val s = slot) {
-                is AuthSlot.Withheld -> commit(AuthTx.Clear(AuthSignedOutReason.USER, s.refreshToken, s.refreshToken, effects, stampHeldNoAutoRestore = false))
+                // (s58.415, G4) RESET in withheld = DISCARD_WITHHELD: an anonymous withheld session is held, never revoked.
+                is AuthSlot.Withheld -> discardWithheldLocked(s).getOrThrow().also { onAnonymousWipe(effects) }
                 is AuthSlot.Session -> commit(AuthTx.Clear(AuthSignedOutReason.USER, null, s.record.refreshToken, effects, stampHeldNoAutoRestore = false))
                 is AuthSlot.Limbo -> commit(AuthTx.Clear(AuthSignedOutReason.USER, null, s.refreshToken, effects, stampHeldNoAutoRestore = false))
                 AuthSlot.Empty -> onAnonymousWipe(effects)
             }
             if (includeHeldGuests) {
                 for (index in heldSlots.indices) {
-                    if (heldSlots[index] != null) commit(AuthTx.Release(index, GuestReleasedReason.RESET, endReason = null))
+                    val g = heldSlots[index]?.parsed ?: continue
+                    if (!originMatches(g.origin)) continue // (G3) another origin's guest is never released here
+                    commit(AuthTx.Release(index, g.userId, GuestReleasedReason.RESET, endReason = null, heldAt = g.heldAt))
+                }
+                // rev 3: the quarantine slots are guest handles too — released only here.
+                for (index in quarantineSlots.indices) {
+                    val q = quarantineSlots[index]?.parsed ?: continue
+                    if (!originMatches(q.origin)) continue
+                    commit(AuthTx.QuarantineRelease(index, q.userId, GuestReleasedReason.RESET, endReason = null, quarantinedAt = q.quarantinedAt))
                 }
             }
         }
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // QUARANTINE (ADR-033 rev 3 §3.8) — recover / discard
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * Try to sign back in as a quarantined guest: its token is presented to
+     * `/token/refresh`. OK → installed exactly like [restoreHeldGuest]
+     * (`SignedIn(RESTORE)` then `GuestReleased(RESTORED)`; a current guest is
+     * held first, a current identified account is revoked). A server-confirmed
+     * `deleted` (s58.415: the only one) → the slot is released (`GuestReleased(DEAD)`)
+     * and this fails [SendoraCloudAuthError.HeldGuestGone]. Any other verdict →
+     * the slot is KEPT and this fails `QUARANTINE_UNRECOVERABLE` (kind SERVER,
+     * retryable). The slot's last access token rides as `accessTokenHint`. A slot
+     * naming the CURRENT user fails `SLOT_IS_CURRENT` (kind CONFIG, nothing sent);
+     * a slot of another API origin is never presented (`QUARANTINE_UNRECOVERABLE`,
+     * kept). Queued in `UNKNOWN`; rejects `SESSION_WITHHELD`.
+     */
+    suspend fun recoverQuarantinedGuest(userId: String): Result<SendoraCloudAuthUser> {
+        awaitSettledIfUnknown()?.let { return Result.failure(it) }
+        return serialize {
+            rejectIfWithheld()?.let { return@serialize Result.failure(it) }
+            if (userId == currentUser?.id) return@serialize Result.failure(slotIsCurrentError())
+            val index = quarantineSlots.indexOfFirst { it?.parsed?.userId == userId }
+            if (index < 0) return@serialize Result.failure(quarantineNotFound(userId))
+            val q = quarantineSlots[index]!!.parsed!!
+            if (!originMatches(q.origin)) {
+                return@serialize Result.failure(SendoraCloudAuthError.Unknown(
+                    "This guest's token was issued by another API origin (${q.origin}); it is kept and never sent to this one",
+                    code = "QUARANTINE_UNRECOVERABLE", kind = SendoraCloudAuthErrorKind.SERVER,
+                ))
+            }
+            if (status() == AuthStatus.ANONYMOUS && freeHeldIndex() == null) return@serialize Result.failure(heldLimitError())
+            // (s58.415, Batch C1) an undurable rotation of THIS slot is confirmed first — never re-rotated (no network).
+            if (index in pendingQuarantineWrites &&
+                settleSlotWrite(pendingQuarantineWrites, index, writeQuarantine(index, quarantineSlots[index]!!.parsed!!)) != SlotWrite.OK
+            ) return@serialize Result.failure(storageUnavailableError())
+            identityAttempt { expect ->
+                // (s58.415, L2) the POST and the rotation's write run non-cancellably: a caller cancelled after the server
+                // rotated must not leave the spent token in the slot.
+                val (response, rotation) = withContext(NonCancellable) {
+                    val r = client.post("/auth-service/token/refresh", refreshBody(q.refreshToken, q.accessToken))
+                    r to r?.let { persistQuarantineRotation(index, q, it) }
+                }
+                if (response == null) return@identityAttempt Result.failure(SendoraCloudAuthError.Network("Could not reach the server to recover the quarantined guest"))
+                if (response["success"] == false) {
+                    val error = objectField(response["error"])
+                    val code = error?.get("code") as? String
+                    val endReason = objectField(error?.get("details"))?.get("endReason") as? String
+                    if (code != null && isDeadRefreshError(code)) {
+                        if (endReason != null && endReason in AuthMachineSets.RELEASE_HELD_ON_END_REASONS) {
+                            commit(AuthTx.QuarantineRelease(index, q.userId, GuestReleasedReason.DEAD, endReason, quarantinedAt = q.quarantinedAt))
+                            return@identityAttempt Result.failure(SendoraCloudAuthError.HeldGuestGone("The quarantined guest is no longer available ($endReason)", endReason))
+                        }
+                        return@identityAttempt Result.failure(SendoraCloudAuthError.Unknown(
+                            "The server still refuses this guest's token; it stays quarantined",
+                            code = "QUARANTINE_UNRECOVERABLE", kind = SendoraCloudAuthErrorKind.SERVER,
+                        ))
+                    }
+                    return@identityAttempt Result.failure(parseError(response) ?: SendoraCloudAuthError.Unknown("Refresh failed"))
+                }
+                @Suppress("UNCHECKED_CAST")
+                val data = response["data"] as? Map<String, Any?>
+                    ?: return@identityAttempt Result.failure(SendoraCloudAuthError.Unknown("Malformed refresh response"))
+                @Suppress("UNCHECKED_CAST")
+                val trio = readTokenTrio((data["tokens"] as? Map<String, Any?>) ?: data)
+                    ?: return@identityAttempt Result.failure(SendoraCloudAuthError.Unknown("Malformed refresh response"))
+                // (step-2, Gemini LOW-2 / parity F13) A response with no `user` falls back to the token's claims — the
+                // server has already rotated, so failing here would leave the spent token in the slot.
+                @Suppress("UNCHECKED_CAST")
+                val user = (data["user"] as? Map<String, Any?>)?.let(AuthCodecs::userFromMap)
+                    ?: userFromClaims(trio.first, q.userId)
+                if (user.id != q.userId) {
+                    return@identityAttempt Result.failure(SendoraCloudAuthError.Unknown(
+                        "The quarantined guest's refresh was answered for a different account; nothing was changed",
+                        code = "HELD_GUEST_IDENTITY_MISMATCH",
+                    ))
+                }
+                // Persist the rotation into the slot FIRST (the presented token is now spent server-side) — and CONFIRM it
+                // (step-2 T8): not on disk ⇒ the slot keeps R2 in memory (re-written on the next tick) and nothing is installed.
+                // (s58.415, L2) the write already ran inside the non-cancellable section above; this reads its outcome.
+                if (rotation == SlotWrite.PENDING) {
+                    return@identityAttempt Result.failure(storageUnavailableError())
+                }
+                val record = AuthRecord(user, trio.first, trio.second, clock() + trio.third * 1000L)
+                if (verdictFor(record) == ProjectVerdict.MISMATCH) {
+                    return@identityAttempt Result.failure(SendoraCloudAuthError.HeldGuestProjectMismatch(
+                        "The quarantined guest belongs to project ${record.projectClaim}, not ${machine.expectedProjectId}",
+                        record.projectClaim, machine.expectedProjectId,
+                    ))
+                }
+                val outcome = commitIdentity(AuthTx.Install(
+                    record = record, reason = InstallReason.RESTORE, expectIdentity = expect,
+                    holdPreviousGuest = true, revokePreviousIdentified = true,
+                    emit = Emit.SignedIn(AuthSignedInCause.RESTORE),
+                ))
+                if (outcome !is CommitOutcome.Applied) return@identityAttempt Result.failure(outcome.asError(record))
+                // Install first, THEN release the slot (never a window with zero handles) — (step-2 T7) and only once the
+                // installed session is CONFIRMED on disk: a pending commit keeps the slot (its rotated token is the only
+                // durable copy); hydrate drops it later as a duplicate of the current user.
+                if (!pendingCommit) commit(AuthTx.QuarantineRelease(index, q.userId, GuestReleasedReason.RESTORED, endReason = null, quarantinedAt = q.quarantinedAt))
+                Result.success(record.user)
+            }
+        }
+    }
+
+    /**
+     * Erase a quarantined guest for good (`POST /guest/discard` with its own
+     * token). A 2xx or a 404 (the token is already dead) releases the slot
+     * (`GuestReleased(DISCARDED)`); anything else keeps it. Rejects
+     * `SESSION_WITHHELD`.
+     */
+    suspend fun discardQuarantinedGuest(userId: String): Result<Unit> = serialize {
+        rejectIfWithheld()?.let { return@serialize Result.failure(it) }
+        if (userId == currentUser?.id) return@serialize Result.failure(slotIsCurrentError())
+        val index = quarantineSlots.indexOfFirst { it?.parsed?.let { q -> q.userId == userId && originMatches(q.origin) } == true }
+        if (index < 0) return@serialize Result.failure(quarantineNotFound(userId))
+        val q = quarantineSlots[index]!!.parsed!!
+        val response = client.post("/auth-service/guest/discard", mapOf("refreshToken" to q.refreshToken))
+            ?: return@serialize Result.failure(SendoraCloudAuthError.Network("discardQuarantinedGuest failed (network error)"))
+        val err = parseError(response)
+        if (err != null && err.status != 404) return@serialize Result.failure(err)
+        commit(AuthTx.QuarantineRelease(index, q.userId, GuestReleasedReason.DISCARDED, endReason = null, quarantinedAt = q.quarantinedAt))
+        Result.success(Unit)
+    }
+
+    private fun quarantineNotFound(userId: String) =
+        SendoraCloudAuthError.Unknown("No quarantined guest with userId $userId", code = "QUARANTINED_GUEST_NOT_FOUND")
+
+    /** (s58.415, G5) A slot verb named the CURRENT user: refused, nothing sent (acting on it would erase / replace the live session). */
+    private fun slotIsCurrentError() = SendoraCloudAuthError.Unknown(
+        "That guest is the current session, not a held or quarantined one; nothing was done",
+        code = "SLOT_IS_CURRENT", kind = SendoraCloudAuthErrorKind.CONFIG,
+    )
+
+    private fun storageUnavailableError() = SendoraCloudAuthError.Unknown(
+        "The device's secure storage cannot be read or written right now (e.g. the phone is locked or the disk is full); the stored session is kept — retry once it is available",
+        code = "STORAGE_UNAVAILABLE", kind = SendoraCloudAuthErrorKind.NETWORK,
+    )
 
     // ═══════════════════════════════════════════════════════════════════════
     // SESSION VERBS (not transitions; reject in WITHHELD)
@@ -1969,7 +2385,7 @@ class SendoraCloudAuth internal constructor(
     suspend fun resetPassword(token: String, newPassword: String): Result<Unit> = guardedResult {
         val response = client.post(
             "/auth-service/password/reset",
-            mapOf("token" to token, "newPassword" to newPassword),
+            mapOf("token" to token, "password" to newPassword),
         )
         parseError(response)?.let { Result.failure(it) } ?: Result.success(Unit)
     }
@@ -2180,11 +2596,18 @@ class SendoraCloudAuth internal constructor(
             client = client,
             secureAvailable = { storage.isSecureAvailable },
             bearerProvider = { if (slot is AuthSlot.Withheld) null else getAccessToken() },
-            installSession = { payload ->
+            // (step-2, review M3) the INV-17 gate, before the system sheet: never a passkey session over an unreadable one.
+            storageGate = { awaitSettledIfUnknown() },
+            installSession = { payload -> withContext(io) {
                 mutex.withLock {
                     // A passkey sign-in is a SWITCH through the commit funnel: the
                     // minted session is validated, a current guest is HELD, and
                     // only then is the new session installed.
+                    if (storageUnavailable) {
+                        // Unreadable again (a re-read failed): install NOTHING over it; the minted session is revoked.
+                        (payload["tokens"] as? Map<*, *>)?.get("refreshToken")?.let { rt -> background { client.post("/auth-service/token/revoke", mapOf("refreshToken" to rt)) } }
+                        throw storageUnavailableError()
+                    }
                     if (!storage.isSecureAvailable || slot is AuthSlot.Withheld) null
                     else identityAttempt { expect ->
                         val response = mapOf("data" to payload)
@@ -2197,10 +2620,12 @@ class SendoraCloudAuth internal constructor(
                         if (outcome is CommitOutcome.Applied) {
                             recordLegacyResponseSignals(payload, record.user)
                             record.user
+                        } else if (outcome is CommitOutcome.StorageFailed || outcome is CommitOutcome.HeldLimit) {
+                            throw outcome.asError(record)
                         } else null
                     }
                 }
-            },
+            } },
         )
     }
 
@@ -2219,7 +2644,7 @@ class SendoraCloudAuth internal constructor(
      */
     private suspend fun <T> guardedResult(block: suspend () -> Result<T>): Result<T> =
         try {
-            block()
+            withContext(io) { block() }
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -2232,7 +2657,7 @@ class SendoraCloudAuth internal constructor(
      */
     private suspend fun <T> guardedValue(block: suspend () -> T): T =
         try {
-            block()
+            withContext(io) { block() }
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -2262,17 +2687,88 @@ class SendoraCloudAuth internal constructor(
      * blocks `signOut()`. Offline, the proactive cron keeps retrying the
      * refresh and completes the waiters when it lands.
      */
-    private suspend fun awaitSettledIfUnknown() {
+    private suspend fun awaitSettledIfUnknown(): SendoraCloudAuthError? = withContext(io) { awaitSettledIfUnknownOnIo() }
+
+    /** (step-2 T16) [awaitSettledIfUnknown]'s body — it re-reads (hydrate) and refreshes (marker commit): never on Main. */
+    private suspend fun awaitSettledIfUnknownOnIo(): SendoraCloudAuthError? {
+        // (s58.415, H9) The secure tier could not even be OPENED (a Keystore error at launch): one re-open, else the typed
+        // refusal at once — the 4.x `SecureStorageUnavailable` contract, but the status stays UNKNOWN, never SIGNED_OUT.
+        if (storageUnavailable && !storage.isSecureAvailable && !recoverStorage()) {
+            return SendoraCloudAuthError.SecureStorageUnavailable("EncryptedSharedPreferences could not be opened — the stored session is kept; retry")
+        }
+        // rev 3, INV-17: an unreadable store is waited on (re-read every second), then refused — NEVER minted over.
+        if (storageUnavailable) awaitStorageReadable()?.let { return it }
+        // (s58.415, Batch C2) keys given up as unreadable: re-read; still failing → refused with nothing sent.
+        guardGivenUpKeys()?.let { return it }
         while (hydrated && slot is AuthSlot.Limbo) {
             refreshAccessToken(staleToken = STALE_NONE)
-            if (slot !is AuthSlot.Limbo) return
+            if (slot !is AuthSlot.Limbo) return null
             val waiter = CompletableDeferred<Unit>()
             synchronized(settleWaiters) {
-                if (slot !is AuthSlot.Limbo) return
+                if (slot !is AuthSlot.Limbo) return null
                 settleWaiters += waiter
             }
             waiter.await()
         }
+        return null
+    }
+
+    /**
+     * (rev 3, INV-17) A session-installing verb while a storage READ is failing: re-read every second for up to
+     * `STORAGE_UNAVAILABLE_QUEUE_MS`, then `STORAGE_UNAVAILABLE` (kind NETWORK, retryable). Never a mint over a
+     * session we cannot read — once the device unlocks, the next write would overwrite the real account (FS3).
+     */
+    private suspend fun awaitStorageReadable(): SendoraCloudAuthError? {
+        val deadline = clock() + AuthMachineSets.STORAGE_UNAVAILABLE_QUEUE_MS
+        var unlockedThroughout = deviceUnlocked()
+        while (true) {
+            if (recoverStorage()) return null
+            unlockedThroughout = unlockedThroughout && deviceUnlocked()
+            val left = deadline - clock()
+            if (left <= 0L && unlockedThroughout) {
+                // (step-2 T2, review M2) It kept failing for the WHOLE window with the user unlocked: on Android a
+                // per-value EncryptedSharedPreferences decrypt failure is DETERMINISTIC (same bytes, same in-memory
+                // keyset — no Keystore call per value), so it will never succeed. Holding forever would lock the player
+                // out of every verb for good. Proceed as if absent; nothing is deleted.
+                acceptPermanentReadFailure()
+                return null
+            }
+            if (left <= 0L) return storageUnavailableError()
+            sleep(minOf(1_000L, left))
+        }
+    }
+
+    /** (step-2 T2) Give up on the reads that failed for good: hydrate what IS readable, delete nothing. */
+    private fun acceptPermanentReadFailure() = synchronized(hydrateLock) {
+        if (!storageUnavailable) return@synchronized
+        permanentlyUnreadable += sessionReadErrors
+        overwriteGuard += sessionReadErrors
+        SendoraCloudLogger.error("Stored session keys ${sessionReadErrors.sorted()} cannot be read on an unlocked device — continuing without them (their bytes are kept)")
+        hydrate()
+        // (Batch C2) A coherent `auth_session` made the session out of what IS readable: the unreadable keys are that same
+        // session's own copies — nothing else's credential to protect.
+        if (slot is AuthSlot.Session) overwriteGuard.clear()
+        if (storageUnavailable) return@synchronized
+        notifySettledIfNeeded()
+        runDeferredSignOut()
+    }
+
+    /**
+     * (rev 3, INV-17) Re-read the store; on success the normal hydrate runs and a recovered session is announced
+     * (`SignedIn`, no cause — the RN `recover` parity). `true` when the store is readable now. Called by every
+     * queued verb, and by the parent SDK on `ACTION_USER_UNLOCKED` and on app foreground.
+     */
+    internal fun recoverStorage(): Boolean = synchronized(hydrateLock) {
+        if (!storageUnavailable) return@synchronized true
+        // (s58.415, H9) a store that failed to OPEN is opened again first.
+        if (!storage.isSecureAvailable && !storage.reopenSecure()) return@synchronized false
+        hydrate()
+        if (storageUnavailable) return@synchronized false
+        // (step-2 T9) A sign-out requested meanwhile runs now — and the recovered session is not announced first.
+        if (!deferredSignOut) currentUser?.let { emitAuthState(AuthStateChange.SignedIn(it)) }
+        notifySettledIfNeeded()
+        runDeferredSignOut()
+        true
     }
 
     private fun notifySettledIfNeeded() {
@@ -2296,7 +2792,11 @@ class SendoraCloudAuth internal constructor(
      * the identity snapshot its result will be CAS'd against at commit.
      */
     private suspend fun <T> identityAttempt(block: suspend (expect: String?) -> T): T {
-        refreshMutex.withLock { }
+        // rev 3, INV-16: a rotated pair still pending its write lands BEFORE an identity verb builds on it.
+        refreshMutex.withLock { if (anyPendingWrite()) commit(AuthTx.RetryPendingCommit) }
+        // (s58.415, D3) a Block Store backup not yet read in this process is imported before any identity change (a
+        // sign-in on a fresh install must not overwrite the backup's guest before it is held on this device).
+        reconcileBackupIfPending()
         identityAttemptPending = true
         try {
             return block(identityKey())
@@ -2305,8 +2805,23 @@ class SendoraCloudAuth internal constructor(
         }
     }
 
-    /** An identity commit awaits any refresh in flight at COMMIT time too, and excludes one while it runs. */
-    private suspend fun commitIdentity(tx: AuthTx.Install): CommitOutcome = refreshMutex.withLock { commit(tx) }
+    /**
+     * An identity commit awaits any refresh in flight at COMMIT time too, and excludes one while it runs.
+     *
+     * (step-2 T5, review M5) Before it HOLDS the current guest: when that guest's last refresh outcome is UNKNOWN (a
+     * grace retry is pending for its token — the server may already have rotated it), run that ONE refresh now, so the
+     * hold carries the live successor and not a possibly-spent token (restoring a spent token past the grace is
+     * `reuse` → kept forever). Offline it stays as is (a restore inside the grace replays).
+     */
+    private suspend fun commitIdentity(tx: AuthTx.Install): CommitOutcome {
+        if (tx.holdPreviousGuest) {
+            val current = (slot as? AuthSlot.Session)?.record
+            if (current != null && current.user.isAnonymous && current.user.id != tx.record.user.id && graceRetry?.sent == current.refreshToken) {
+                refreshAccessToken(staleToken = current.accessToken, graceAttempt = true)
+            }
+        }
+        return refreshMutex.withLock { commit(tx) }
+    }
 
     private suspend fun commitIdentityUser(tx: AuthTx.UpdateUser): Boolean = refreshMutex.withLock { commit(tx) }
 
@@ -2321,7 +2836,9 @@ class SendoraCloudAuth internal constructor(
 
     /** `id` may be omitted ONLY when exactly one guest is held (§3.5 — the dialog-to-tap TOCTOU). */
     private fun resolveHeldIndex(id: String?): Result<Int> {
-        val occupied = heldSlots.indices.filter { heldSlots[it]?.parsed != null }
+        // (s58.415, G5) the CURRENT user's slot is refused by name, never picked; (G3) another origin's slot is reserved.
+        if (id != null && id == currentUser?.id) return Result.failure(slotIsCurrentError())
+        val occupied = heldSlots.indices.filter { i -> heldSlots[i]?.parsed?.let { it.userId != currentUser?.id && originMatches(it.origin) } == true }
         if (id == null) {
             return when (occupied.size) {
                 0 -> Result.failure(SendoraCloudAuthError.Unknown("No held guest on this device", code = "HELD_GUEST_NOT_FOUND"))
@@ -2342,7 +2859,7 @@ class SendoraCloudAuth internal constructor(
         return heldSlots.indices
             .filter { i ->
                 val g = heldSlots[i]?.parsed ?: return@filter false
-                g.autoRestore && (g.project == null || expected == null || g.project == expected)
+                g.autoRestore && originMatches(g.origin) && g.userId != currentUser?.id && (g.project == null || expected == null || g.project == expected)
             }
             .sortedByDescending { heldSlots[it]!!.parsed!!.heldAt }
     }
@@ -2396,7 +2913,9 @@ class SendoraCloudAuth internal constructor(
                     // restore and the MINT auto-restore), so the events read
                     // `SignedIn(RESTORE)` then `GuestReleased(RESTORED)` (fixture rows
                     // `restore.held_guest` + `mint.auto_restore`).
-                    commit(AuthTx.Release(index, GuestReleasedReason.RESTORED, endReason = null))
+                    // (step-2 T7) …and only once the installed session is CONFIRMED on disk. A pending commit keeps the slot
+                    // (rotated in place by refreshHeld — the guest's only durable copy); hydrate's INV-9 dedupe drops it later.
+                    if (!pendingCommit) commit(AuthTx.Release(index, guest.userId, GuestReleasedReason.RESTORED, endReason = null, heldAt = guest.heldAt))
                     RestoreOutcome.Restored(record.user)
                 }
             }
@@ -2405,11 +2924,12 @@ class SendoraCloudAuth internal constructor(
 
     /** The CLAIM row (29): refreshHeld → persist into the slot → `POST /merge` → install the target pair → release. */
     private suspend fun claimSlot(index: Int): Result<ClaimResult> = identityAttempt { expect ->
+        val guestId = heldSlots[index]?.parsed?.userId
         when (val r = refreshHeld(index)) {
             is HeldRefresh.Dead -> Result.failure(SendoraCloudAuthError.HeldGuestGone("The held guest is no longer available (${r.endReason})", r.endReason))
             is HeldRefresh.Kept -> Result.failure(SendoraCloudAuthError.RestoreFailed("The held guest's token was refused without proof it is gone; the slot is kept — retry later", r.endReason))
             is HeldRefresh.Failed -> Result.failure(r.error)
-            is HeldRefresh.Rotated -> mergeRaw(r.record.refreshToken, expect, releaseIndex = index)
+            is HeldRefresh.Rotated -> mergeRaw(r.record.refreshToken, expect, release = guestId?.let { Triple(index, it, heldSlots[index]?.parsed?.heldAt) })
         }
     }
 
@@ -2420,7 +2940,7 @@ class SendoraCloudAuth internal constructor(
      * had never worked against a real server; the unit suites asserted the wrong names. Pinned to the shared
      * schema's keys by `WireSchemaContractTest`.
      */
-    private suspend fun mergeRaw(anonRefreshToken: String, expect: String?, releaseIndex: Int? = null): Result<ClaimResult> {
+    private suspend fun mergeRaw(anonRefreshToken: String, expect: String?, release: Triple<Int, String, Long?>? = null): Result<ClaimResult> {
         val current = slot as? AuthSlot.Session
             ?: return Result.failure(SendoraCloudAuthError.Unauthorized("merge requires an identified session"))
         val response = client.post("/auth-service/merge", mapOf("anonymousRefreshToken" to anonRefreshToken, "targetRefreshToken" to current.record.refreshToken))
@@ -2439,7 +2959,7 @@ class SendoraCloudAuth internal constructor(
             emit = Emit.UserUpdated(AuthUserUpdatedCause.MERGE),
         ))
         if (outcome !is CommitOutcome.Applied) return Result.failure(outcome.asError(record))
-        releaseIndex?.let { commit(AuthTx.Release(it, GuestReleasedReason.CLAIMED, endReason = null)) }
+        release?.let { (i, userId, heldAt) -> commit(AuthTx.Release(i, userId, GuestReleasedReason.CLAIMED, endReason = null, heldAt = heldAt)) }
         fun n(k: String) = (data[k] as? Number)?.toInt() ?: 0
         return Result.success(ClaimResult(record.user, MergeStats(
             mergedUserId = data["mergedUserId"] as? String ?: record.user.id,
@@ -2461,27 +2981,45 @@ class SendoraCloudAuth internal constructor(
      * Present a HELD token to `/token/refresh` (the only time a held token is
      * ever presented — the proactive cron never refreshes a held guest). A
      * rotation is persisted INTO ITS SLOT by sent-token CAS before anything
-     * else happens (row 22). A dead verdict releases the slot ONLY for
-     * `endReason` ∈ deleted|revoked|expired (row 25); `reuse` or an absent
-     * reason KEEPS it.
+     * else happens (row 22).
+     *
+     * (s58.415, zero guest-loss G1) A dead verdict releases the slot ONLY on a server-confirmed `deleted` (the slot's last
+     * access token rides as `accessTokenHint`). Any other dead verdict MOVES the token to a free quarantine slot
+     * (confirmed) and then releases the held slot by occupant; with no free quarantine slot the held slot is KEPT with
+     * `autoRestore = false` (confirmed), so neither auto-restore nor `ensureSession()` presents it again. Both surface a
+     * retryable `restore_failed` ([HeldRefresh.Kept]). (L2) The POST and the slot write run non-cancellably.
      */
     private suspend fun refreshHeld(index: Int): HeldRefresh {
+        // ⚠ (s58.415, Batch C1 — Codex #1) A rotation of this slot that never reached the disk is re-written and CONFIRMED
+        // before the slot is presented again: re-rotating an undurable R2 → R3 strands R1 (ADR-036 recovers only a DIRECT
+        // successor never presented). Still not durable → STORAGE_UNAVAILABLE, nothing sent.
+        if (index in pendingHeldWrites) {
+            val pending = heldSlots[index]?.parsed
+            if (pending == null || settleSlotWrite(pendingHeldWrites, index, writeHeld(index, pending)) != SlotWrite.OK) {
+                return HeldRefresh.Failed(storageUnavailableError())
+            }
+        }
         val guest = heldSlots[index]?.parsed
             ?: return HeldRefresh.Failed(SendoraCloudAuthError.Unknown("Held guest not found", code = "HELD_GUEST_NOT_FOUND"))
+        if (!originMatches(guest.origin)) return HeldRefresh.Failed(SendoraCloudAuthError.Unknown("Held guest not found", code = "HELD_GUEST_NOT_FOUND"))
+        return withContext(NonCancellable) { refreshHeldLocked(index, guest) }
+    }
+
+    private suspend fun refreshHeldLocked(index: Int, guest: HeldGuest): HeldRefresh {
         val sent = guest.refreshToken
-        val response = client.post("/auth-service/token/refresh", mapOf("refreshToken" to sent))
+        val response = client.post("/auth-service/token/refresh", refreshBody(sent, guest.accessToken))
             ?: return HeldRefresh.Failed(SendoraCloudAuthError.Network("Could not reach the server to refresh the held guest"))
         if (response["success"] == false) {
             val error = objectField(response["error"])
             val code = error?.get("code") as? String
             val endReason = objectField(error?.get("details"))?.get("endReason") as? String
             if (code != null && isDeadRefreshError(code)) {
-                return if (endReason != null && endReason in AuthMachineSets.RELEASE_HELD_ON_END_REASONS) {
-                    commit(AuthTx.Release(index, GuestReleasedReason.DEAD, endReason))
-                    HeldRefresh.Dead(endReason)
-                } else {
-                    HeldRefresh.Kept(endReason)
+                if (endReason != null && endReason in AuthMachineSets.RELEASE_HELD_ON_END_REASONS) {
+                    commit(AuthTx.Release(index, guest.userId, GuestReleasedReason.DEAD, endReason, heldAt = guest.heldAt))
+                    return HeldRefresh.Dead(endReason)
                 }
+                commit(AuthTx.QuarantineHeld(index, guest, endReason))
+                return HeldRefresh.Kept(endReason)
             }
             return HeldRefresh.Failed(parseError(response) ?: SendoraCloudAuthError.Unknown("Refresh failed"))
         }
@@ -2491,9 +3029,10 @@ class SendoraCloudAuth internal constructor(
         @Suppress("UNCHECKED_CAST")
         val tokenFields = (data["tokens"] as? Map<String, Any?>) ?: data // nested since s58.76 (see refreshAccessToken)
         val trio = readTokenTrio(tokenFields) ?: return HeldRefresh.Failed(SendoraCloudAuthError.Unknown("Malformed refresh response"))
+        // (step-2, parity F13) no `user` on the answer → the token's claims (the server has already rotated).
         @Suppress("UNCHECKED_CAST")
         val user = (data["user"] as? Map<String, Any?>)?.let(AuthCodecs::userFromMap)
-            ?: return HeldRefresh.Failed(SendoraCloudAuthError.Unknown("Refresh response carries no user"))
+            ?: userFromClaims(trio.first, guest.userId)
         // ⚠ IDENTITY TRIPWIRE (s58.360, parity RN 1.41.2 / web 3.24.2 / iOS 5.4.2). The
         // refresh must come back for the held GUEST. Before the server fix
         // `/token/refresh` preferred the `sd_rt` cookie over the body; wherever a cookie
@@ -2510,11 +3049,46 @@ class SendoraCloudAuth internal constructor(
             )
         }
         val record = AuthRecord(user, trio.first, trio.second, clock() + trio.third * 1000L)
-        if (!commit(AuthTx.RotateHeld(index, sent = sent, newRefresh = trio.second, project = null, recordProject = false))) {
-            return HeldRefresh.Failed(SendoraCloudAuthError.Superseded("The held slot changed while its token was being refreshed"))
+        when (commit(AuthTx.RotateHeld(index, sent = sent, newRefresh = trio.second, project = null, recordProject = false, newAccess = trio.first))) {
+            SlotWrite.CAS -> return HeldRefresh.Failed(SendoraCloudAuthError.Superseded("The held slot changed while its token was being refreshed"))
+            // (step-2 T8) The rotated token is NOT on disk (the old one is spent server-side): it stays in the in-memory
+            // slot (re-written on the next tick; a retry presents it) and this attempt stops — kept, retryable.
+            SlotWrite.PENDING -> return HeldRefresh.Kept(null)
+            SlotWrite.OK -> Unit
         }
         return HeldRefresh.Rotated(record)
     }
+
+    /**
+     * (s58.415, L2) The rotation a quarantine recovery's refresh produced, persisted into its slot INSIDE the
+     * non-cancellable section (identity tripwire first: an answer for another account writes nothing). `null` = nothing
+     * to persist (a refusal, an unreadable answer, a mismatching account).
+     */
+    private fun persistQuarantineRotation(index: Int, q: QuarantinedGuest, response: Map<String, Any?>): SlotWrite? {
+        if (response["success"] == false) return null
+        @Suppress("UNCHECKED_CAST")
+        val data = response["data"] as? Map<String, Any?> ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val trio = readTokenTrio((data["tokens"] as? Map<String, Any?>) ?: data) ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val user = (data["user"] as? Map<String, Any?>)?.let(AuthCodecs::userFromMap) ?: userFromClaims(trio.first, q.userId)
+        if (user.id != q.userId) return null
+        return commit(AuthTx.QuarantineTokens(index, sent = q.refreshToken, newRefresh = trio.second, newAccess = trio.first))
+    }
+
+    /**
+     * (s58.415, G2) The `/token/refresh` body: the refresh token, plus the session's last access token as
+     * `accessTokenHint` when one is known (≤ 8 KB) — so a token the server has no row for is answered `deleted` only when
+     * it is this workspace's and its account is gone, `unknown` otherwise.
+     */
+    private fun refreshBody(refreshToken: String, accessToken: String?): Map<String, Any?> {
+        val body = mutableMapOf<String, Any?>("refreshToken" to refreshToken)
+        accessToken?.takeIf { it.isNotEmpty() && it.length <= AuthMachineSets.ACCESS_TOKEN_HINT_MAX }?.let { body["accessTokenHint"] = it }
+        return body
+    }
+
+    /** (s58.415, G3) A slot / record origin that may be presented to the configured API: absent (older record) or equal. */
+    private fun originMatches(origin: String?): Boolean = origin == null || machine.origin == null || origin == machine.origin
 
     /**
      * Hot-path token refresh for the CURRENT session, single-flight under
@@ -2525,60 +3099,186 @@ class SendoraCloudAuth internal constructor(
      * CAS (row 20) and judged by the ProjectGuard before install (row 21);
      * from `UNKNOWN` this is the gap-fill that settles the status.
      */
-    private suspend fun refreshAccessToken(staleToken: String? = null): String? = refreshMutex.withLock {
-        val nowMs = clock()
-        val (cached, expiresAt) = currentTokenAndDeadline()
-        val refresh = when (val s = slot) {
-            is AuthSlot.Session -> s.record.refreshToken
-            is AuthSlot.Limbo -> s.refreshToken
-            else -> return@withLock null
-        }
-        // Re-check after acquiring the lock; another caller may have already
-        // refreshed. Same combined guard as the fast path — but never for an
-        // UNKNOWN record (its token is not servable until the gap-fill settles
-        // it) and never the very token the caller asked to replace
-        // ([staleToken]: a forced refresh or the proactive anticipation, both of
-        // which hold a token that still passes the guard).
-        if (slot is AuthSlot.Session && canServeToken(cached, expiresAt, nowMs) && (staleToken == null || cached != staleToken)) {
-            return@withLock cached
-        }
-        val response = client.post("/auth-service/token/refresh", mapOf("refreshToken" to refresh))
-        if (response != null && response["success"] == false) {
-            val error = objectField(response["error"])
-            val code = error?.get("code") as? String
-            if (code != null && isDeadRefreshError(code)) {
-                // ADR-033 B11: the server's own end reason rides in `SignedOut.endReason`;
-                // `reason` is ALWAYS SESSION_EXPIRED (4.26.1 — see AuthSignedOutReason).
-                // The Clear CAS'es on the token the server rejected — a sign-in or
-                // signOut that landed meanwhile is not the session declared dead.
-                val endReason = objectField(error?.get("details"))?.get("endReason") as? String
-                commit(AuthTx.Clear(
-                    reason = AuthSignedOutReason.SESSION_EXPIRED, expectRefresh = refresh, revokeToken = null,
-                    endReason = endReason,
-                    effects = AuthWipeEffects(rotateDeviceId = false, clearQueue = false, clearUserId = true),
-                    stampHeldNoAutoRestore = false,
-                ))
+    private suspend fun refreshAccessToken(staleToken: String? = null, graceAttempt: Boolean = false): String? =
+        // ⚠ (s58.415, zero guest-loss L2) The marker → POST → commit section is NON-CANCELLABLE. An app calling
+        // `getAccessToken()` from `viewModelScope` / `lifecycleScope` is cancelled when its screen closes; before this the
+        // cancellation surfaced out of `client.post` AFTER the server had rotated, the rotated pair was dropped, and no
+        // grace retry was armed — the next refresh presented a spent token (`reuse`). The caller still sees its
+        // cancellation (thrown when this returns); the rotation lands and the retry is armed regardless.
+        // (The body stays IN this function: `sdk-contract-golden.test.ts` pins its `data["tokens"]` read here.)
+        withContext(NonCancellable) {
+        var retry: Pair<String, Long>? = null
+        val result = refreshMutex.withLock {
+            val nowMs = clock()
+            val (cached, expiresAt) = currentTokenAndDeadline()
+            val refresh = when (val s = slot) {
+                is AuthSlot.Session -> s.record.refreshToken
+                is AuthSlot.Limbo -> s.refreshToken
+                else -> return@withLock null
             }
-            return@withLock null
+            // Re-check after acquiring the lock; another caller may have already
+            // refreshed. Same combined guard as the fast path — but never for an
+            // UNKNOWN record (its token is not servable until the gap-fill settles
+            // it) and never the very token the caller asked to replace
+            // ([staleToken]: a forced refresh or the proactive anticipation, both of
+            // which hold a token that still passes the guard).
+            if (slot is AuthSlot.Session && canServeToken(cached, expiresAt, nowMs) && (staleToken == null || cached != staleToken)) {
+                return@withLock cached
+            }
+            // (step-2, review M7) The refresh is exempt from the transport breaker (so an unrelated `/events` 5xx can never
+            // skip a grace retry), so it keeps its OWN back-off: an app-triggered refresh inside it sends nothing — every
+            // `getAccessToken()` of every API call in an outage would otherwise be a `/token/refresh`. The scheduled
+            // grace retries are the schedule and pass.
+            if (!graceAttempt && nowMs < refreshCooldownUntil) return@withLock null
+            // (step-2 T12) A rotated pair still unconfirmed on disk blocks the next rotation: re-write it first; still not
+            // on disk ⇒ do not rotate again (a second rotation would leave disk two tokens behind).
+            if (pendingCommit) {
+                commit(AuthTx.RetryPendingCommit)
+                if (pendingCommit) return@withLock null
+            }
+            // (step-2 T1) Every attempt that is not itself a scheduled grace retry starts a NEW schedule (2/5/15/35 s from
+            // THIS attempt): anchoring it to the token's first-ever attempt left a later lost answer with no retry at all.
+            if (!graceAttempt || graceRetry?.sent != refresh) graceRetry = GraceRetry(refresh, nowMs)
+            // rev 3, INV-16: the marker lands — CONFIRMED — BEFORE the request, so a lost answer or a write that never
+            // reaches disk is known at the next launch (which refreshes at once, inside the server's 60 s grace). A
+            // marker we cannot write ABORTS the refresh: the token on disk is still good; never send without it.
+            if (!commit(AuthTx.Marker((slot as? AuthSlot.Session)?.record?.sid, nowMs))) return@withLock null
+            // (s58.415, G2) the stored access token rides as `accessTokenHint`.
+            val response = client.post("/auth-service/token/refresh", refreshBody(refresh, cached))
+            if (response == null) {
+                // REFRESH_OUTCOME_UNKNOWN (timeout — ApiClient's withTimeoutOrNull discards a late answer — or a
+                // dropped connection): the server may already have rotated. NOT a failure: keep the marker and retry
+                // the SAME token on the grace schedule (an app-triggered refresh backs off meanwhile, M7).
+                noteRefreshFailure(0L)
+                retry = refresh to 0L
+                return@withLock null
+            }
+            if (response["success"] == false) {
+                val error = objectField(response["error"])
+                val code = error?.get("code") as? String
+                if (code != null && isDeadRefreshError(code)) {
+                    graceRetry = null
+                    refreshFailureCount = 0
+                    refreshCooldownUntil = 0L
+                    // ADR-033 B11: the server's own end reason rides in `SignedOut.endReason`;
+                    // `reason` is ALWAYS SESSION_EXPIRED (4.26.1 — see AuthSignedOutReason).
+                    // The Clear CAS'es on the token the server rejected — a sign-in or
+                    // signOut that landed meanwhile is not the session declared dead.
+                    val endReason = objectField(error?.get("details"))?.get("endReason") as? String
+                    if (!currentOwnerIdentified() && endReason != "deleted") {
+                        // ⚠⚠ (s58.415, zero guest-loss G1) A GUEST's token — or one whose owner cannot be determined — is
+                        // thrown away ONLY on a server-confirmed `deleted` (the refresh carried `accessTokenHint`). Every
+                        // other dead verdict (`reuse`, `revoked`, `expired`, `unknown`, absent) QUARANTINES it first (the
+                        // device's only handle on that account; ADR-036 / support can still bring it back), then clears.
+                        // (step-2 T6) No handle could be made (no FREE readable slot — a full quarantine is never
+                        // overwritten — or the write did not confirm): the session is KEPT and the refresh backs off.
+                        if (!commit(AuthTx.Quarantine(sent = refresh, endReason = endReason)) && getRefreshToken() == refresh) {
+                            refreshCooldownUntil = clock() + QUARANTINE_HOLD_BACKOFF_MS
+                        }
+                    } else {
+                        commit(AuthTx.Clear(
+                            reason = AuthSignedOutReason.SESSION_EXPIRED, expectRefresh = refresh, revokeToken = null,
+                            endReason = endReason,
+                            effects = AuthWipeEffects(rotateDeviceId = false, clearQueue = false, clearUserId = true),
+                            stampHeldNoAutoRestore = false,
+                        ))
+                    }
+                } else {
+                    // REFRESH_TRANSIENT (429 / 5xx / generic 401): no identity change; the CURRENT session's first
+                    // retries follow the grace schedule with the same token (the server's own wait wins when longer).
+                    val hinted = (objectField(error?.get("details"))?.get("retryAfterSeconds") as? Number)?.toLong() ?: 0L
+                    val serverMs = minOf(maxOf(hinted, 0L), 300L) * 1000L
+                    noteRefreshFailure(serverMs)
+                    retry = refresh to serverMs
+                }
+                return@withLock null
+            }
+            @Suppress("UNCHECKED_CAST")
+            val data = response["data"] as? Map<String, Any?>
+            // The rotated trio lives under `data.tokens` (alongside `data.user`),
+            // matching every other auth response. It was FLAT before s58.76, and
+            // reading the wrong level does not fail loudly — it just never
+            // refreshes, so the session dies at access-token expiry. Accept both.
+            @Suppress("UNCHECKED_CAST")
+            val tokenFields = if (data == null) null else (data["tokens"] as? Map<String, Any?>) ?: data
+            val trio = tokenFields?.let { readTokenTrio(it) }
+            if (trio == null) {
+                // A 2xx we cannot read: the server may have rotated — outcome unknown, same as a lost answer.
+                noteRefreshFailure(0L)
+                retry = refresh to 0L
+                return@withLock null
+            }
+            graceRetry = null
+            refreshFailureCount = 0
+            refreshCooldownUntil = 0L
+            @Suppress("UNCHECKED_CAST")
+            val user = (data?.get("user") as? Map<String, Any?>)?.let(AuthCodecs::userFromMap)
+            val outcome = commit(AuthTx.Rotate(sent = refresh, accessToken = trio.first, refreshToken = trio.second, expiresAt = nowMs + trio.third * 1000L, user = user))
+            if (outcome == RotateOutcome.APPLIED) trio.first else null
         }
-        @Suppress("UNCHECKED_CAST")
-        val data = response?.get("data") as? Map<String, Any?> ?: return@withLock null
-        // The rotated trio lives under `data.tokens` (alongside `data.user`),
-        // matching every other auth response. It was FLAT before s58.76, and
-        // reading the wrong level does not fail loudly — it just never
-        // refreshes, so the session dies at access-token expiry. Accept both.
-        @Suppress("UNCHECKED_CAST")
-        val tokenFields = (data["tokens"] as? Map<String, Any?>) ?: data
-        val trio = readTokenTrio(tokenFields) ?: return@withLock null
-        @Suppress("UNCHECKED_CAST")
-        val user = (data["user"] as? Map<String, Any?>)?.let(AuthCodecs::userFromMap)
-        val outcome = commit(AuthTx.Rotate(sent = refresh, accessToken = trio.first, refreshToken = trio.second, expiresAt = nowMs + trio.third * 1000L, user = user))
-        if (outcome == RotateOutcome.APPLIED) trio.first else null
+        // Outside `refreshMutex`: the retry is a new refresh and takes the lock itself. (s58.415, L2) Still inside the
+        // non-cancellable section — a cancelled caller never leaves a lost answer without its retry armed.
+        retry?.let { (sent, serverMs) -> scheduleGraceRetry(sent, serverMs) }
+        result
+        }
+
+    /**
+     * (s58.415, G1) Is the CURRENT session's owner KNOWN to be an identified account? A guest — or an owner that cannot be
+     * determined (no user, no readable `is_anonymous` claim) — is not: its token is only dropped on a confirmed `deleted`.
+     */
+    private fun currentOwnerIdentified(): Boolean = when (val s = slot) {
+        is AuthSlot.Session -> !s.record.user.isAnonymous
+        is AuthSlot.Limbo -> s.user?.let { !it.isAnonymous } ?: claimsSayIdentified(s.accessToken)
+        else -> false
+    }
+
+    /** `true` only when the access token READABLY says `is_anonymous: false`. */
+    private fun claimsSayIdentified(accessToken: String?): Boolean {
+        val c = decodeJwtPayload(accessToken) ?: return false
+        return c.has("is_anonymous") && !c.optBoolean("is_anonymous", true)
+    }
+
+    /**
+     * (rev 3, INV-16 C) Arm the next grace retry of [sent]: the next offset of `REFRESH_RETRY_OFFSETS_MS` measured
+     * from the start of this refresh ATTEMPT (step-2 T1 — not the token's first-ever attempt), one attempt per offset, inside `REFRESH_RETRY_DEADLINE_MS`
+     * (the server's own wait wins when it is later). Past the deadline the cron takes over. Same token every time —
+     * inside the server's 60 s grace a replay hands back the pair whose answer was lost.
+     */
+    private fun scheduleGraceRetry(sent: String, serverMs: Long) {
+        val g = graceRetry ?: return
+        if (g.sent != sent || g.armed) return
+        val now = clock()
+        val offset = AuthMachineSets.REFRESH_RETRY_OFFSETS_MS.firstOrNull { it > now - g.firstAt } ?: return
+        val at = maxOf(g.firstAt + offset, now + serverMs)
+        if (at - g.firstAt > AuthMachineSets.REFRESH_RETRY_DEADLINE_MS) return
+        g.armed = true
+        schedule(maxOf(0L, at - now)) {
+            g.armed = false
+            if (graceRetry === g && getRefreshToken() == sent) refreshAccessToken(staleToken = accessToken ?: STALE_NONE, graceAttempt = true)
+        }
+    }
+
+    /** (review M7) One more transient refresh failure: back off 1, 2, 4 … 30 s, never shorter than the server's wait. */
+    private fun noteRefreshFailure(serverMs: Long) {
+        refreshFailureCount += 1
+        val backoff = minOf(REFRESH_BACKOFF_CAP_MS, 1_000L shl minOf(refreshFailureCount - 1, 15))
+        refreshCooldownUntil = clock() + maxOf(backoff, serverMs)
     }
 
     /** The proactive tick (60 s + foreground): repair, anticipate, or gap-fill. Paused during an identity attempt. */
     private suspend fun tickProactive() {
         if (identityAttemptPending) return
+        // rev 3, INV-16: re-write a rotated pair whose write did not confirm — never re-rotate to repair it.
+        if (anyPendingWrite()) refreshMutex.withLock { commit(AuthTx.RetryPendingCommit) }
+        // (s58.415, L2) A refresh of the CURRENT token whose outcome is unknown and whose grace retry is NOT armed (its
+        // caller was cancelled before the retry could be scheduled — or the schedule ran out): refresh it NOW, inside the
+        // server's grace if we still can, instead of waiting for the access token's anticipation threshold.
+        graceRetry?.let { g ->
+            if (!g.armed && g.sent == getRefreshToken()) {
+                refreshAccessToken(staleToken = accessToken ?: STALE_NONE, graceAttempt = true)
+                return
+            }
+        }
         val nowMs = clock()
         when (val s = slot) {
             is AuthSlot.Limbo -> { refreshAndReconcile(nowMs); return }
@@ -2601,6 +3301,161 @@ class SendoraCloudAuth internal constructor(
             }
             else -> return
         }
+    }
+
+    // ─── s58.415 (D3) — the Google Block Store backup of the guests ─────────
+
+    /**
+     * Something a backup reflects changed (a confirmed install / rotation, a hold, a release, a clear): sync once, soon,
+     * off the auth path. Coalesced; a no-op without a backup seam.
+     */
+    private fun backupDirty() {
+        if (backup == null) return
+        if (backupScheduled.getAndSet(true)) return
+        schedule(0L) {
+            backupScheduled.set(false)
+            syncBackup()
+        }
+    }
+
+    private fun clearBackupClearPending() {
+        if (storage.plainGet(AuthKeys.BACKUP_CLEAR_PENDING) != null) storage.plainCommit(AuthKeys.BACKUP_CLEAR_PENDING, null)
+    }
+
+    /** An explicit sign-out / discard / account deletion: the backup's CURRENT entry must go (confirmed before it is forgotten). */
+    private fun markBackupClearPending() {
+        if (backup == null) return
+        storage.plainCommit(AuthKeys.BACKUP_CLEAR_PENDING, "1")
+    }
+
+    /**
+     * Write the backup from the SETTLED in-memory state: the current GUEST (refresh + access token + user id + origin;
+     * never an identified account) and every held / quarantined guest. Never while the backup has not been read yet in
+     * this process ([backupRestorePending] — it may hold a guest this device does not have), never from UNKNOWN /
+     * WITHHELD / an unreadable store, never a session whose write is not confirmed. Best effort; failures are logged.
+     */
+    internal suspend fun syncBackup() {
+        val b = backup ?: return
+        backupMutex.withLock {
+            if (backupRestorePending || storageUnavailable || !hydrated) return
+            val s = slot
+            if (s is AuthSlot.Limbo || s is AuthSlot.Withheld) return
+            if (pendingCommit) return
+            val current = (s as? AuthSlot.Session)?.record?.takeIf { it.user.isAnonymous }
+            if (current != null) {
+                val json = JSONObject().apply {
+                    put("v", 1); put("userId", current.user.id); put("refreshToken", current.refreshToken)
+                    put("accessToken", current.accessToken); put("sid", current.sid ?: JSONObject.NULL)
+                    put("project", current.projectClaim ?: current.user.project ?: JSONObject.NULL)
+                    machine.origin?.let { put("origin", it) }
+                    put("savedAt", clock())
+                }.toString().toByteArray(Charsets.UTF_8)
+                // A NEW guest replaced the entry an explicit sign-out wanted gone: nothing left to protect.
+                if (b.write(AuthKeys.BACKUP_CURRENT_KEY, json)) clearBackupClearPending()
+            } else if (b.delete(listOf(AuthKeys.BACKUP_CURRENT_KEY))) {
+                clearBackupClearPending()
+            }
+            val held = heldSlots.mapNotNull { it?.parsed }.sortedByDescending { it.heldAt }
+            val quarantined = quarantineSlots.mapNotNull { it?.parsed }.sortedByDescending { it.quarantinedAt }
+            if (held.isEmpty() && quarantined.isEmpty()) b.delete(listOf(AuthKeys.BACKUP_SLOTS_KEY))
+            else b.write(AuthKeys.BACKUP_SLOTS_KEY, slotsBackupBytes(held, quarantined))
+        }
+    }
+
+    /**
+     * The slots entry, inside Block Store's 4 KB per entry: with every access token if it fits, else the access tokens
+     * are dropped oldest first (they are only `accessTokenHint`s), then the oldest quarantined guests.
+     */
+    private fun slotsBackupBytes(held: List<HeldGuest>, quarantined: List<QuarantinedGuest>): ByteArray {
+        val h = held.toMutableList()
+        val q = quarantined.toMutableList()
+        fun encode() = JSONObject().apply {
+            put("v", 1)
+            put("held", org.json.JSONArray().apply { h.forEach { put(it.toJsonObject()) } })
+            put("quarantine", org.json.JSONArray().apply { q.forEach { put(it.toJsonObject()) } })
+        }.toString().toByteArray(Charsets.UTF_8)
+        var bytes = encode()
+        while (bytes.size > BACKUP_ENTRY_MAX_BYTES) {
+            val qi = q.indexOfLast { it.accessToken != null }
+            val hi = h.indexOfLast { it.accessToken != null }
+            when {
+                qi >= 0 -> q[qi] = q[qi].copy(accessToken = null)
+                hi >= 0 -> h[hi] = h[hi].copy(accessToken = null)
+                q.isNotEmpty() -> q.removeAt(q.lastIndex)
+                h.isNotEmpty() -> h.removeAt(h.lastIndex)
+                else -> break
+            }
+            bytes = encode()
+        }
+        return bytes
+    }
+
+    /**
+     * (D3) The first identity change of a process whose hydrate found NO local session reads the Block Store backup
+     * first (bounded; a failed read leaves it pending — retried on the next verb — and never blocks the verb). Every guest
+     * found there that this device does not hold lands in a FREE slot: the backed-up CURRENT guest as the NEWEST held
+     * guest (`autoRestore`, so `ensureSession()` restores it — refresh first: a cloned token answered `reuse` is
+     * quarantined, never destroyed), the held guests as held, the quarantined as quarantined. A guest of another API
+     * origin lands reserved (never presented). Until every guest is placed nothing is written to the backup.
+     * ⚠ The CURRENT entry is skipped while an explicit sign-out's removal is unconfirmed (it would resurrect it).
+     */
+    private suspend fun reconcileBackupIfPending() {
+        val b = backup ?: return
+        if (!backupRestorePending || storageUnavailable || slot is AuthSlot.Withheld) return
+        val data = b.read(listOf(AuthKeys.BACKUP_CURRENT_KEY, AuthKeys.BACKUP_SLOTS_KEY)) ?: run {
+            SendoraCloudLogger.error("The guest backup could not be read — continuing without it (retried on the next sign-in)")
+            return
+        }
+        val held = mutableListOf<HeldGuest>()
+        val quarantined = mutableListOf<QuarantinedGuest>()
+        data[AuthKeys.BACKUP_SLOTS_KEY]?.let { bytes ->
+            runCatching {
+                val o = JSONObject(String(bytes, Charsets.UTF_8))
+                o.optJSONArray("held")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { HeldGuest.fromJsonObject(it) }?.let { held += it } }
+                o.optJSONArray("quarantine")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { QuarantinedGuest.fromJsonObject(it) }?.let { quarantined += it } }
+            }.onFailure { SendoraCloudLogger.error("Unreadable guest backup (slots) — ignored", it) }
+        }
+        var currentGuest: HeldGuest? = null
+        if (storage.plainGet(AuthKeys.BACKUP_CLEAR_PENDING) == null) data[AuthKeys.BACKUP_CURRENT_KEY]?.let { bytes ->
+            runCatching {
+                val o = JSONObject(String(bytes, Charsets.UTF_8))
+                val userId = o.optString("userId", ""); val refresh = o.optString("refreshToken", "")
+                if (o.optInt("v", -1) == 1 && userId.isNotEmpty() && refresh.isNotEmpty()) {
+                    currentGuest = HeldGuest(
+                        userId = userId, sid = o.optString("sid", "").takeIf { it.isNotEmpty() && it != "null" },
+                        refreshToken = refresh, tokenAtHold = refresh, heldAt = 0L,
+                        project = if (o.isNull("project")) null else o.optString("project", "").takeIf { it.isNotEmpty() },
+                        autoRestore = true,
+                        accessToken = o.optString("accessToken", "").takeIf { it.isNotEmpty() },
+                        origin = o.optString("origin", "").takeIf { it.isNotEmpty() },
+                    )
+                }
+            }.onFailure { SendoraCloudLogger.error("Unreadable guest backup (current) — ignored", it) }
+        }
+        var complete = true
+        for (g in held + listOfNotNull(currentGuest)) {
+            if (g.refreshToken in knownRefreshTokens() || g.userId == currentUser?.id) continue
+            val i = freeHeldIndex()
+            // The backed-up CURRENT guest is placed LAST, as the newest: the auto-restore picks it first.
+            val toWrite = if (g === currentGuest) g.copy(heldAt = nextHeldAt()) else g
+            if (i != null && writeHeld(i, toWrite)) continue
+            if (i != null) { heldSlots[i] = null; storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[i] to null)) }
+            quarantined += QuarantinedGuest(g.userId, g.sid, g.refreshToken, clock(), g.project, g.accessToken, g.origin)
+        }
+        for (q in quarantined) {
+            if (q.refreshToken in knownRefreshTokens() || q.userId == currentUser?.id) continue
+            val i = freeQuarantineIndex()
+            if (i != null && writeQuarantine(i, q)) continue
+            if (i != null) { quarantineSlots[i] = null; storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[i] to null)) }
+            complete = false
+        }
+        if (!complete) {
+            SendoraCloudLogger.error("Not every backed-up guest found a free slot on this device — the backup is left untouched")
+            return
+        }
+        backupRestorePending = false
+        backupReconciled = true
+        backupDirty()
     }
 
     // ─── parsing ───────────────────────────────────────────────────────────
@@ -2727,6 +3582,26 @@ class SendoraCloudAuth internal constructor(
         return if (p == expected) ProjectVerdict.MATCH else ProjectVerdict.MISMATCH
     }
 
+    /** (step-2 T10 / parity F14) Is a LIMBO record a guest? Its disk user when readable, else the access token's claim. */
+    private fun limboIsGuest(s: AuthSlot.Limbo): Boolean =
+        s.user?.isAnonymous ?: (decodeJwtPayload(s.accessToken)?.optBoolean("is_anonymous", false) == true)
+
+    /**
+     * (step-2, Gemini LOW-2) The user a refresh answer implies when it carries none: the access token's claims, pinned
+     * to [userId] (the slot's guest — the identity tripwire compares against it). Never persisted beyond the record.
+     */
+    private fun userFromClaims(accessToken: String, userId: String): SendoraCloudAuthUser {
+        val c = decodeJwtPayload(accessToken)
+        val projectKnown = c?.has(PROJECT_CLAIM) == true
+        return SendoraCloudAuthUser(
+            id = c?.optString("sub", "")?.takeIf { it.isNotEmpty() } ?: userId,
+            email = null, emailVerified = false, name = null,
+            isAnonymous = c?.optBoolean("is_anonymous", true) ?: true,
+            project = if (projectKnown && !c!!.isNull(PROJECT_CLAIM)) c.opt(PROJECT_CLAIM) as? String else null,
+            projectKnown = projectKnown,
+        )
+    }
+
     private fun actualProjectOf(record: AuthRecord): String? =
         record.projectClaim ?: if (record.projectClaimPresent) null else record.user.project
 
@@ -2750,11 +3625,52 @@ class SendoraCloudAuth internal constructor(
     // ═══════════════════════════════════════════════════════════════════════
 
     private fun hydrate() {
-        // Held slots first: fixed keys, each KEPT when unparseable (P11).
-        for (i in heldSlots.indices) {
-            val raw = storage.secureGet(AuthKeys.HELD_SLOT_KEYS[i])
-            heldSlots[i] = raw?.let { HeldSlot(it, HeldGuest.fromJson(it)) }
+        // (s58.415, H9) The secure tier could not be OPENED (a Keystore error at launch — not unreadable content): that is
+        // "storage unavailable", never "signed out". Status UNKNOWN, nothing written, nothing removed — the INV-16 marker
+        // included (it is what tells the next good launch to refresh at once). Re-opened by [recoverStorage].
+        if (!storage.isSecureAvailable) {
+            storageUnavailable = true
+            sessionReadErrors = emptySet()
+            slot = AuthSlot.Empty
+            heldReportPending = emptyList()
+            hydrated = true
+            return
         }
+        // rev 3, INV-17: every hydrate read goes through the CHECKED read. A read that ERRORS (a value the encrypted
+        // store cannot decrypt right now) is recorded and NEVER read as absent; the key is never deleted.
+        val readErrors = mutableSetOf<String>()
+        // (step-2 T2) A key given up as PERMANENTLY unreadable reads as absent (its bytes stay on disk, untouched).
+        fun read(key: String): String? = try { storage.secureRead(key) } catch (_: StorageReadException) { if (key !in permanentlyUnreadable) readErrors += key; null }
+        fun readLong(key: String): Long = try { storage.secureReadLong(key) } catch (_: StorageReadException) { if (key !in permanentlyUnreadable) readErrors += key; 0L }
+        // Held slots first: fixed keys, each KEPT when unparseable (P11) — and RESERVED when unreadable (rev 3).
+        for (i in heldSlots.indices) {
+            val key = AuthKeys.HELD_SLOT_KEYS[i]
+            val raw = read(key)
+            heldSlots[i] = if (key in readErrors) HeldSlot("", null, unreadable = true) else raw?.let { HeldSlot(it, HeldGuest.fromJson(it)) }
+        }
+        // rev 3: the quarantine slots — an unreadable / unparseable one is RESERVED (never free, never overwritten).
+        for (i in quarantineSlots.indices) {
+            val key = AuthKeys.QUARANTINE_SLOT_KEYS[i]
+            val raw = read(key)
+            quarantineSlots[i] = if (key in readErrors) QuarantineSlot("", null, unreadable = true) else raw?.let { QuarantineSlot(it, QuarantinedGuest.fromJson(it)) }
+        }
+        val frozenRefresh = read(AuthKeys.REFRESH)
+        val sessionRaw = read(AuthKeys.SESSION)
+        val legacyUserRawRead = read(AuthKeys.USER)
+        val legacyAccessRead = read(AuthKeys.ACCESS)
+        val legacyExpiresRead = readLong(AuthKeys.EXPIRES)
+        sessionReadErrors = readErrors.filter { it in AuthKeys.SLOT_KEYS }.toSet()
+        if (readErrors.any { it in AuthKeys.SLOT_KEYS }) {
+            // `hydrate.read_error`: stay UNKNOWN{storageUnavailable}. Write NOTHING, remove NOTHING (no stale-blob
+            // clear, no write-forward, no leftover drop, no dedupe), no cron. Re-read on ACTION_USER_UNLOCKED /
+            // foreground (the parent SDK) and on every queued verb ([recoverStorage]).
+            storageUnavailable = true
+            slot = AuthSlot.Empty
+            heldReportPending = emptyList()
+            hydrated = true
+            return
+        }
+        storageUnavailable = false
         // Read-first: `auth_session`; else the four frozen keys (write-forward on a coherent install).
         //
         // ⚠ DOWNGRADE CYCLE. A 4.25.0 does not know `auth_session`: its signOut() /
@@ -2765,27 +3681,48 @@ class SendoraCloudAuth internal constructor(
         // key — every install writes the frozen keys FIRST, so a crash can leave
         // "frozen without record" (write-forward repairs it) but never "record
         // without frozen". A record with no matching frozen counterpart (absent,
-        // different, or unparseable) is a leftover: cleared silently — no event,
-        // no network — and the frozen keys are the truth.
-        val frozenRefresh = storage.secureGet(AuthKeys.REFRESH)
-        var sessionJson = storage.secureGet(AuthKeys.SESSION)
+        // different, or unparseable) is a leftover: never installed, and the frozen keys are the truth.
+        // ⚠ (s58.415, zero guest-loss G7) …and a leftover that carries a GUEST's (or an undeterminable owner's) refresh
+        // token is never DELETED either: it is moved to QUARANTINE first (confirmed), and the record is dropped only then.
+        var sessionJson = sessionRaw
         var session = sessionJson?.let { AuthCodecs.sessionFromJson(it) }
-        if (sessionJson != null && (session?.refreshToken.isNullOrEmpty() || session?.refreshToken != frozenRefresh)) {
-            commit(AuthTx.DropLeftoverRecord)
+        // (step-2 T2) A frozen refresh key that is permanently UNREADABLE is not the absent key a 4.25.0 sign-out leaves:
+        // a coherent `auth_session` is then the session (never dropped as a leftover — it may be the only readable copy).
+        val frozenUnreadable = frozenRefresh == null && AuthKeys.REFRESH in permanentlyUnreadable
+        var keepLeftoverRecord = false
+        if (sessionJson != null && (session?.refreshToken.isNullOrEmpty() || (session?.refreshToken != frozenRefresh && !frozenUnreadable))) {
+            // An "older generation of the same session" exists only when the frozen session (its refresh token) is there.
+            val frozenUserId = if (frozenRefresh != null) legacyUserRawRead?.let { AuthCodecs.userFromJson(it) }?.id else null
+            if (rescueLeftoverRecord(session, frozenUserId = frozenUserId)) commit(AuthTx.DropLeftoverRecord)
+            else keepLeftoverRecord = true
             sessionJson = null
             session = null
         }
         val fromLegacy = session == null
-        val legacyUserRaw = if (fromLegacy) storage.secureGet(AuthKeys.USER) else null
+        val legacyUserRaw = if (fromLegacy) legacyUserRawRead else null
         val user = if (fromLegacy) legacyUserRaw?.let { AuthCodecs.userFromJson(it) } else session!!.user
-        val access = if (fromLegacy) storage.secureGet(AuthKeys.ACCESS) else session!!.accessToken
-        val refresh = if (fromLegacy) storage.secureGet(AuthKeys.REFRESH) else session!!.refreshToken
-        val expiresAt = if (fromLegacy) storage.secureGetLong(AuthKeys.EXPIRES) else session!!.expiresAt
+        val access = if (fromLegacy) legacyAccessRead else session!!.accessToken
+        val refresh = if (fromLegacy) frozenRefresh else session!!.refreshToken
+        val expiresAt = if (fromLegacy) legacyExpiresRead else session!!.expiresAt
         heldReportPending = session?.heldReportPending ?: emptyList()
 
-        if (refresh.isNullOrEmpty()) {
+        if (!refresh.isNullOrEmpty() && !originMatches(session?.origin)) {
+            // ⚠ (s58.415, G3) `hydrate.project_mismatch` with reason origin_mismatch: the stored session was issued by ANOTHER
+            // API origin (a staging build over prod, an env switch). Presenting it here would ask a backend that never
+            // issued it — which answers `deleted`. WITHHELD: NO network, NO writes, no cron; the token stays where it is.
+            val who = user ?: userFromClaims(access ?: "", decodeJwtPayload(access)?.optString("sub", "")?.takeIf { it.isNotEmpty() } ?: "")
+            val actual = decodeJwtPayload(access)?.let { c -> if (c.has(PROJECT_CLAIM) && !c.isNull(PROJECT_CLAIM)) c.opt(PROJECT_CLAIM) as? String else null } ?: who.project
+            val info = WithheldInfo(machine.expectedProjectId ?: machine.projectId ?: "", actual, who.id, who.isAnonymous).also {
+                it.reason = "origin_mismatch"; it.expectedOrigin = machine.origin; it.actualOrigin = session?.origin
+            }
+            slot = AuthSlot.Withheld(refresh, access, expiresAt, info, session?.origin)
+            cron.disarm()
+            onIdentityWithheld()
+        } else if (refresh.isNullOrEmpty()) {
             // LIMBO_B: a user blob (or tokens) with no refresh token → clear the stale blob → SIGNED_OUT.
-            if (legacyUserRaw != null || access != null || sessionJson != null) commit(AuthTx.ClearStaleBlob)
+            // (step-2 T2) …unless the refresh token IS there but permanently unreadable: then nothing is cleared.
+            // (s58.415, G7) a leftover record that could not be rescued into quarantine keeps its bytes.
+            if ((legacyUserRaw != null || access != null || sessionJson != null) && !frozenUnreadable) commit(AuthTx.ClearStaleBlob(keepSession = keepLeftoverRecord))
             slot = AuthSlot.Empty
         } else if (user == null || access.isNullOrEmpty()) {
             // LIMBO_A: the refresh token is independently valid and the ONLY thing
@@ -2804,18 +3741,164 @@ class SendoraCloudAuth internal constructor(
                 writeForward = fromLegacy,
             ))
         }
-        // INV-9 held-slot dedupe: a slot holding the CURRENT user is dropped (current wins).
-        (slot as? AuthSlot.Session)?.record?.user?.id?.let { currentId ->
-            for (i in heldSlots.indices) {
-                if (heldSlots[i]?.parsed?.userId == currentId) commit(AuthTx.Release(i, GuestReleasedReason.RESET, endReason = null, silent = true))
+        // INV-9 slot dedupe — (s58.415, G5) ONLY a slot whose refresh token IS the current one (never by userId alone: a
+        // held slot of the same user with another token is a different handle, hidden from the lists and refused by the
+        // verbs, but kept). Never in WITHHELD (zero writes there).
+        if (slot !is AuthSlot.Withheld) dropSlotsDuplicatingCurrent()
+        hydrated = true
+        // `hydrate.refresh_inflight` (rev 3, INV-16): a refresh was sent and its rotated pair never confirmed on disk
+        // (the answer was lost, the write failed, or the process died first) — refresh NOW with the token on disk,
+        // inside the server's 60 s grace if we still can; past it a guest is QUARANTINED, never dropped.
+        if (storage.plainGet(AuthKeys.REFRESH_INFLIGHT) != null) {
+            when (slot) {
+                // `staleToken` = the cached access token: the refresh must reach the server even though that token still serves.
+                is AuthSlot.Session, is AuthSlot.Limbo -> schedule(0L) { refreshAccessToken(staleToken = accessToken ?: STALE_NONE) }
+                AuthSlot.Empty -> commit(AuthTx.ClearMarker)
+                is AuthSlot.Withheld -> Unit // a withheld session is never refreshed; the marker waits for a matching build
             }
         }
-        hydrated = true
+        if (slot !is AuthSlot.Withheld) {
+            // (s58.415, L1) Guests on an encrypted store that was set aside (unreadable) and opens now: into free slots.
+            importRecoveredStores()
+            // (s58.415, D3) No local session (a fresh install, a new phone, cleared data): the Block Store backup is read
+            // before the first mint / identity change of this process, and nothing is written to it until then.
+            if (backup != null && slot == AuthSlot.Empty && !backupReconciled) backupRestorePending = true
+        }
         // B15: retry the pending hold reports (fire-and-forget), never from WITHHELD (zero writes there).
         if (slot !is AuthSlot.Withheld) {
             for (userId in heldReportPending) {
                 heldSlots.firstOrNull { it?.parsed?.userId == userId }?.parsed?.let { reportHeld(it) }
             }
+        }
+    }
+
+    /**
+     * (s58.415, G5) Release — silently, by occupant — every held / quarantine slot whose refresh token IS the current
+     * session's: the same handle twice (a restore whose slot release waited for its install to reach the disk, T7).
+     * Run at hydrate and after every CONFIRMED install.
+     */
+    private fun dropSlotsDuplicatingCurrent() {
+        val current = (slot as? AuthSlot.Session)?.record?.refreshToken ?: (slot as? AuthSlot.Limbo)?.refreshToken ?: return
+        for (i in heldSlots.indices) {
+            heldSlots[i]?.parsed?.takeIf { it.refreshToken == current }?.let { g ->
+                commit(AuthTx.Release(i, g.userId, GuestReleasedReason.RESET, endReason = null, silent = true, heldAt = g.heldAt))
+            }
+        }
+        for (i in quarantineSlots.indices) {
+            quarantineSlots[i]?.parsed?.takeIf { it.refreshToken == current }?.let { q ->
+                commit(AuthTx.QuarantineRelease(i, q.userId, GuestReleasedReason.RESET, endReason = null, quarantinedAt = q.quarantinedAt, silent = true))
+            }
+        }
+    }
+
+    /**
+     * (s58.415, G7) A leftover `auth_session` record (its refresh token is not the frozen key's) is never installed — but
+     * when it names a GUEST (or an owner the SDK cannot determine) and is not an older generation of the frozen session's
+     * own user, its token goes to a FREE quarantine slot first. `true` = the record may be dropped now (rescued, a
+     * duplicate, an identified account, or nothing to rescue); `false` = keep its bytes (no free slot / not confirmed).
+     */
+    private fun rescueLeftoverRecord(session: com.sendoracloud.sdk.internal.SessionRecordParts?, frozenUserId: String?): Boolean {
+        val refresh = session?.refreshToken?.takeIf { it.isNotEmpty() } ?: return true
+        val user = session.user
+        if (user != null && !user.isAnonymous) return true
+        if (user == null && claimsSayIdentified(session.accessToken)) return true
+        if (user != null && frozenUserId != null && user.id == frozenUserId) return true // an older token of the SAME session
+        if (knownRefreshTokens().contains(refresh)) return true
+        val claims = decodeJwtPayload(session.accessToken)
+        val q = QuarantinedGuest(
+            userId = user?.id ?: claims?.optString("sub", "")?.takeIf { it.isNotEmpty() } ?: unknownOccupant(refresh),
+            sid = claims?.optString("sid", "")?.takeIf { it.isNotEmpty() },
+            refreshToken = refresh, quarantinedAt = clock(),
+            project = claims?.let { c -> if (c.has(PROJECT_CLAIM) && !c.isNull(PROJECT_CLAIM)) c.opt(PROJECT_CLAIM) as? String else null } ?: user?.project,
+            accessToken = session.accessToken, origin = session.origin,
+        )
+        val i = freeQuarantineIndex() ?: return false
+        if (!writeQuarantine(i, q)) { quarantineSlots[i] = null; storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[i] to null)); return false }
+        SendoraCloudLogger.error("A stored session record no install wrote (a downgrade round trip) carried a guest's token — kept in quarantine")
+        return true
+    }
+
+    /**
+     * (s58.415, Batch C2) Re-read every key T2 gave up as unreadable. `true` = at least one still errors (its bytes may be
+     * a guest's credential — nothing may be written over it). `false` = they all read now (a value or absent): they leave
+     * the given-up set and the caller re-hydrates.
+     */
+    private fun recheckGivenUpKeys(): Boolean {
+        val keys = (permanentlyUnreadable + overwriteGuard).toList()
+        var still = false
+        for (k in keys) {
+            try {
+                if (k == AuthKeys.EXPIRES) storage.secureReadLong(k) else storage.secureRead(k)
+            } catch (_: StorageReadException) {
+                still = true
+            }
+        }
+        if (!still) { permanentlyUnreadable.removeAll(keys.toSet()); overwriteGuard.clear() }
+        return still
+    }
+
+    /**
+     * (s58.415, Batch C2) Before a session-installing verb: while [overwriteGuard] holds keys, re-read them. Still
+     * unreadable → `STORAGE_UNAVAILABLE` (retryable; nothing sent, nothing written). Readable now → the guard lifts and the
+     * store is re-hydrated, so the verb runs against the stored session (an `ensureSession()` returns it).
+     */
+    private fun guardGivenUpKeys(): SendoraCloudAuthError? {
+        if (overwriteGuard.isEmpty()) return null
+        if (recheckGivenUpKeys()) return storageUnavailableError()
+        synchronized(hydrateLock) { hydrate() }
+        notifySettledIfNeeded()
+        return null
+    }
+
+    /** Every refresh token this device holds: the current session's + every readable slot's. */
+    private fun knownRefreshTokens(): Set<String> = buildSet {
+        when (val s = slot) {
+            is AuthSlot.Session -> add(s.record.refreshToken)
+            is AuthSlot.Limbo -> add(s.refreshToken)
+            is AuthSlot.Withheld -> add(s.refreshToken)
+            AuthSlot.Empty -> Unit
+        }
+        heldSlots.forEach { it?.parsed?.let { g -> add(g.refreshToken) } }
+        quarantineSlots.forEach { it?.parsed?.let { q -> add(q.refreshToken) } }
+    }
+
+    /**
+     * (s58.415, L1) An encrypted store that was set aside unreadable and opens now: its guests (current session, held,
+     * quarantined) go into FREE slots of the live store — a guest current session as a held guest (auto-restorable), an
+     * undeterminable owner into quarantine; an identified account is skipped (it has its credential). Tokens already on
+     * the device are skipped. Marked imported only when every guest found a slot (else retried on the next launch).
+     */
+    private fun importRecoveredStores() {
+        val stores: List<RecoveredSecureStore> = try { storage.recoveredStores() } catch (t: Throwable) { SendoraCloudLogger.error("Could not read set-aside stores", t); emptyList() }
+        for (rs in stores) {
+            var complete = true
+            val e = rs.entries
+            fun str(k: String) = (e[k] as? String)?.takeIf { it.isNotEmpty() }
+            val record = str(AuthKeys.SESSION)?.let { AuthCodecs.sessionFromJson(it) }
+            val refresh = record?.refreshToken?.takeIf { it.isNotEmpty() } ?: str(AuthKeys.REFRESH)
+            val access = record?.accessToken ?: str(AuthKeys.ACCESS)
+            val user = record?.user ?: str(AuthKeys.USER)?.let { AuthCodecs.userFromJson(it) }
+            val held = AuthKeys.HELD_SLOT_KEYS.mapNotNull { k -> str(k)?.let { HeldGuest.fromJson(it) } }.toMutableList()
+            val quarantined = AuthKeys.QUARANTINE_SLOT_KEYS.mapNotNull { k -> str(k)?.let { QuarantinedGuest.fromJson(it) } }.toMutableList()
+            if (refresh != null && !(user?.isAnonymous == false || (user == null && claimsSayIdentified(access)))) {
+                val claims = decodeJwtPayload(access)
+                val id = user?.id ?: claims?.optString("sub", "")?.takeIf { it.isNotEmpty() }
+                val project = claims?.let { c -> if (c.has(PROJECT_CLAIM) && !c.isNull(PROJECT_CLAIM)) c.opt(PROJECT_CLAIM) as? String else null } ?: user?.project
+                if (id != null) held += HeldGuest(id, claims?.optString("sid", "")?.takeIf { it.isNotEmpty() }, refresh, refresh, Long.MAX_VALUE, project, true, access, record?.origin)
+                else quarantined += QuarantinedGuest(unknownOccupant(refresh), null, refresh, clock(), project, access, record?.origin)
+            }
+            for (g in held) {
+                if (g.refreshToken in knownRefreshTokens()) continue
+                val placed = freeHeldIndex()?.let { i -> writeHeld(i, g.copy(heldAt = if (g.heldAt == Long.MAX_VALUE) nextHeldAt() else g.heldAt)).also { ok -> if (!ok) heldSlots[i] = null } } == true
+                if (!placed) quarantined += QuarantinedGuest(g.userId, g.sid, g.refreshToken, clock(), g.project, g.accessToken, g.origin)
+            }
+            for (q in quarantined) {
+                if (q.refreshToken in knownRefreshTokens()) continue
+                val placed = freeQuarantineIndex()?.let { i -> writeQuarantine(i, q).also { ok -> if (!ok) quarantineSlots[i] = null } } == true
+                if (!placed) complete = false
+            }
+            if (complete) storage.markRecoveredImported(rs.name)
+            else SendoraCloudLogger.error("Not every guest of the set-aside store ${rs.name} found a free slot — retried on the next launch")
         }
     }
 
@@ -2864,17 +3947,36 @@ class SendoraCloudAuth internal constructor(
         ) : AuthTx()
         class UpdateUser(val user: SendoraCloudAuthUser, val cause: AuthUserUpdatedCause, val expectIdentity: String?) : AuthTx()
         class Rotate(val sent: String, val accessToken: String, val refreshToken: String, val expiresAt: Long, val user: SendoraCloudAuthUser?) : AuthTx()
-        class RotateHeld(val index: Int, val sent: String, val newRefresh: String, val project: String?, val recordProject: Boolean) : AuthTx()
-        class Release(val index: Int, val reason: GuestReleasedReason, val endReason: String?, val silent: Boolean = false) : AuthTx()
+        class RotateHeld(val index: Int, val sent: String, val newRefresh: String, val project: String?, val recordProject: Boolean, val newAccess: String? = null) : AuthTx()
+        /**
+         * (s58.415, G1) A held slot's token came back dead with anything but `deleted`: move it to a FREE quarantine slot
+         * (confirmed), then release the held slot by occupant; no free quarantine slot → keep it with `autoRestore = false`.
+         */
+        class QuarantineHeld(val index: Int, val guest: HeldGuest, val endReason: String?) : AuthTx()
+        /** (rev 3, N4) names the slot AND its occupant: a slot that now holds anyone else is left alone. */
+        class Release(val index: Int, val userId: String, val reason: GuestReleasedReason, val endReason: String?, val silent: Boolean = false, val heldAt: Long? = null) : AuthTx()
         class HeldReported(val userId: String) : AuthTx()
         class MintKey(val key: String?) : AuthTx()
         /** 4.28.0 — remember the server's `knownDeviceToken` for this email (newest first, ≤ 20). */
         class KnownDevice(val email: String, val token: String) : AuthTx()
         /** 4.28.0 — deleteAccount's half: forget the deleted account's known-device token only. */
         class ForgetKnownDevice(val email: String) : AuthTx()
-        object ClearStaleBlob : AuthTx()
+        class ClearStaleBlob(val keepSession: Boolean = false) : AuthTx()
         /** An `auth_session` record with no matching frozen refresh key (a 4.25.0 signed out / deleted under it). */
         object DropLeftoverRecord : AuthTx()
+        // ── ADR-033 rev 3 §3.8 ──
+        /** INV-16: write + CONFIRM the plain-tier refresh marker before a current-session `/token/refresh`. */
+        class Marker(val sid: String?, val startedAt: Long) : AuthTx()
+        /** INV-16: drop the marker (only when it is there). */
+        object ClearMarker : AuthTx()
+        /** INV-16: re-write the in-memory session whose write did not confirm (never re-rotate). */
+        object RetryPendingCommit : AuthTx()
+        /** Decision D / (s58.415, G1): a dead verdict but `deleted` on the CURRENT guest → quarantine its token (confirmed), then clear. */
+        class Quarantine(val sent: String, val endReason: String?) : AuthTx()
+        /** CAS per quarantine slot: a recovery's rotation persisted into the slot before anything else. */
+        class QuarantineTokens(val index: Int, val sent: String, val newRefresh: String, val newAccess: String? = null) : AuthTx()
+        /** N4: release BY OCCUPANT. */
+        class QuarantineRelease(val index: Int, val userId: String, val reason: GuestReleasedReason, val endReason: String?, val quarantinedAt: Long? = null, val silent: Boolean = false) : AuthTx()
     }
 
     private sealed class CommitOutcome {
@@ -2884,6 +3986,8 @@ class SendoraCloudAuth internal constructor(
         object Withheld : CommitOutcome()
         object StayUnknown : CommitOutcome()
         object HeldLimit : CommitOutcome()
+        /** (rev 3) The previous guest's hold could not be CONFIRMED on disk — nothing installed, the new session revoked. */
+        object StorageFailed : CommitOutcome()
 
         fun asError(record: AuthRecord): SendoraCloudAuthError = when (this) {
             is Applied -> SendoraCloudAuthError.Unknown("applied")
@@ -2894,10 +3998,27 @@ class SendoraCloudAuth internal constructor(
             Withheld -> SendoraCloudAuthError.SessionWithheld("The session was withheld")
             StayUnknown -> SendoraCloudAuthError.Network("The session's project could not be determined")
             HeldLimit -> SendoraCloudAuthError.HeldGuestLimit("All held-guest slots are occupied")
+            StorageFailed -> SendoraCloudAuthError.Unknown(
+                "The current guest could not be saved to this device's storage, so it was not replaced; retry",
+                code = "STORAGE_UNAVAILABLE", kind = SendoraCloudAuthErrorKind.NETWORK,
+            )
         }
     }
 
     private enum class RotateOutcome { APPLIED, WITHHELD, DROPPED }
+
+    /** (step-2 T8) A held / quarantine slot rotation: landed, PENDING (in memory, write not confirmed — retried), or CAS-dropped. */
+    private enum class SlotWrite { OK, PENDING, CAS }
+
+    /**
+     * The fire-and-forget revoke of an install that did not happen — the session a mint / sign-in just created. ⚠ Never
+     * on RESTORE (a held guest or a quarantined one being recovered): that token is the guest's only credential, already
+     * persisted into its slot by `RotateHeld` / `QuarantineTokens` (step-2 T4, review H1).
+     */
+    private fun revokeUnlessRestoring(tx: AuthTx.Install, record: AuthRecord) {
+        if (tx.reason == InstallReason.RESTORE) return
+        background { client.post("/auth-service/token/revoke", mapOf("refreshToken" to record.refreshToken)) }
+    }
 
     private fun commit(tx: AuthTx.Install): CommitOutcome {
         val record = tx.record
@@ -2916,8 +4037,8 @@ class SendoraCloudAuth internal constructor(
                     return CommitOutcome.Withheld
                 }
                 // A record minted by THIS process under THIS key: install nothing,
-                // revoke what was minted, reject loudly (§8-Q14).
-                background { client.post("/auth-service/token/revoke", mapOf("refreshToken" to record.refreshToken)) }
+                // revoke what was minted, reject loudly (§8-Q14). Never a guest being restored (step-2 T4).
+                revokeUnlessRestoring(tx, record)
                 return CommitOutcome.ProjectMismatch(expected, actual)
             }
             ProjectVerdict.UNKNOWN -> if (tx.reason == InstallReason.HYDRATE) {
@@ -2930,20 +4051,43 @@ class SendoraCloudAuth internal constructor(
         }
         // 2. Identity CAS (INV-2): the session this result was derived from must still be current.
         if (tx.reason != InstallReason.HYDRATE && identityKey() != tx.expectIdentity) {
-            background { client.post("/auth-service/token/revoke", mapOf("refreshToken" to record.refreshToken)) }
+            revokeUnlessRestoring(tx, record)
+            return CommitOutcome.CasDropped
+        }
+        // 2b. ⚠ (s58.415, Batch C2 — Codex #3) Keys T2 gave up as unreadable may still be a guest's only credential: an
+        //     install never writes over them blind. Re-read: still unreadable → refuse; readable now → re-hydrate (that
+        //     stored session comes back) and drop this result. A freshly minted / signed-in pair is revoked either way.
+        if (tx.reason != InstallReason.HYDRATE && overwriteGuard.isNotEmpty()) {
+            val stillUnreadable = recheckGivenUpKeys()
+            revokeUnlessRestoring(tx, record)
+            if (stillUnreadable) return CommitOutcome.StorageFailed
+            synchronized(hydrateLock) { hydrate() }
+            notifySettledIfNeeded()
             return CommitOutcome.CasDropped
         }
         // 3. The previous slot: HOLD a guest (slot written FIRST), revoke a different identified account.
         val previous = (slot as? AuthSlot.Session)?.record
         var heldPrevious: HeldGuest? = null
+        var heldIndex = -1
         if (previous != null && previous.user.id != record.user.id) {
             if (previous.user.isAnonymous && tx.holdPreviousGuest) {
                 val free = freeHeldIndex() ?: return CommitOutcome.HeldLimit
                 heldPrevious = HeldGuest(
                     userId = previous.user.id, sid = previous.sid, refreshToken = previous.refreshToken,
                     tokenAtHold = previous.refreshToken, heldAt = nextHeldAt(), project = previous.projectClaim, autoRestore = true,
+                    // (s58.415, G2 / G3) the last access token (sent as accessTokenHint) and the API origin it belongs to.
+                    accessToken = previous.accessToken, origin = machine.origin,
                 )
-                writeHeld(free, heldPrevious)
+                // rev 3, INV-16 / step-2 T4: the hold must be CONFIRMED before the guest's only token leaves the current slot.
+                // Unconfirmed ⇒ undo it (memory and the prefs mirror), install NOTHING; a freshly minted session is revoked —
+                // but never a guest being RESTORED (its rotated token is its only handle, already in its slot: H1).
+                if (!writeHeld(free, heldPrevious)) {
+                    heldSlots[free] = null
+                    storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[free] to null))
+                    revokeUnlessRestoring(tx, record)
+                    return CommitOutcome.StorageFailed
+                }
+                heldIndex = free
                 heldReportPending = heldReportPending + previous.user.id
             } else if (!previous.user.isAnonymous && tx.revokePreviousIdentified) {
                 val token = previous.refreshToken
@@ -2954,9 +4098,32 @@ class SendoraCloudAuth internal constructor(
         //    A hydrate writes ONLY to carry a legacy (4.25.0) record forward into
         //    `auth_session`; re-reading an `auth_session` the SDK wrote itself
         //    writes nothing (boot is a read).
-        if (tx.reason != InstallReason.HYDRATE || tx.writeForward) writeSlot(record)
-        if (tx.reason == InstallReason.MINT) storage.plainPut(AuthKeys.MINT_KEY, null)
+        //    rev 3, INV-16: a write that did not confirm leaves the session working in memory as a PENDING COMMIT
+        //    (retried on the next tick / before the next identity verb); a MINT then keeps its mint key, so a
+        //    process death re-presents it and gets the same guest back (B10).
+        val landed = if (tx.reason != InstallReason.HYDRATE || tx.writeForward) writeSlot(record) else true
+        if (tx.reason == InstallReason.MINT && !landed) {
+            // ⚠ (s58.415, Batch C3 — Codex #4 / #7) A minted guest is handed to the app ONLY once its session is on disk.
+            // Not durable → it is DROPPED (never installed, never returned), the mint key is KEPT (a retry replays the same
+            // guest — B10; past the key's 24 h the server mints fresh, and the first guest was never exposed), nothing is
+            // revoked. The prefs mirror goes back to what the disk holds, and a hold made for this mint is undone.
+            if (previous != null) writeSlot(previous)
+            else storage.secureCommit(AuthKeys.SLOT_KEYS.filter { it !in permanentlyUnreadable }.map { it to null })
+            if (heldIndex >= 0 && heldPrevious != null) {
+                heldSlots[heldIndex] = null
+                storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[heldIndex] to null))
+                heldReportPending = heldReportPending - heldPrevious.userId
+            }
+            return CommitOutcome.StorageFailed
+        }
+        pendingCommit = !landed
+        // (s58.415, G6) The mint key is cleared only once the minted session is DURABLE — else by the pending-commit retry
+        // when it lands (a death before that re-presents the key and gets the same guest back, B10).
+        if (tx.reason == InstallReason.MINT) { if (landed) clearMintKey() else mintKeyClearPending = true }
         slot = AuthSlot.Session(record)
+        // (s58.415, G5) the same-handle coherence check at every CONFIRMED install, not only at hydrate. A RESTORE releases
+        // its own slot right after (with its `GuestReleased(RESTORED)`), so it is not pre-empted here.
+        if (landed && tx.reason != InstallReason.HYDRATE && tx.reason != InstallReason.RESTORE) dropSlotsDuplicatingCurrent()
         // 5. Cron + parent hook.
         cron.arm { tickProactive() }
         onIdentityChange(record.user.id)
@@ -2971,6 +4138,8 @@ class SendoraCloudAuth internal constructor(
             is Emit.UserUpdated -> emitAuthState(AuthStateChange.UserUpdated(record.user, e.cause))
         }
         notifySettledIfNeeded()
+        // (s58.415, D3) a confirmed install (or a hold) is backed up — best effort, off this path.
+        if (landed || heldPrevious != null) backupDirty()
         return CommitOutcome.Applied(heldPrevious != null)
     }
 
@@ -2983,6 +4152,8 @@ class SendoraCloudAuth internal constructor(
             AuthSlot.Empty -> return false
         }
         if (tx.expectRefresh != null && tx.expectRefresh != currentRefresh) return false
+        // Decision C (2026-10-26) removed J.1's hold-on-sign-out (and its quarantine fallback): a guest's sign-out drops
+        // its token like an account's. A guest is HELD only when a sign-in / switch / restore REPLACES it (commit(Install)).
         clearSlotKeys()
         slot = AuthSlot.Empty
         heldReportPending = emptyList()
@@ -2999,6 +4170,7 @@ class SendoraCloudAuth internal constructor(
         emitAuthState(AuthStateChange.SignedOut(tx.reason, tx.endReason))
         tx.revokeToken?.let { token -> background { client.post("/auth-service/token/revoke", mapOf("refreshToken" to token)) } }
         notifySettledIfNeeded()
+        backupDirty()
         return true
     }
 
@@ -3006,8 +4178,10 @@ class SendoraCloudAuth internal constructor(
         val s = slot as? AuthSlot.Session ?: return false
         if (identityKey() != tx.expectIdentity) return false
         val record = s.record.copy(user = tx.user)
-        writeSlot(record)
+        val landed = writeSlot(record)
+        if (!landed) pendingCommit = true
         slot = AuthSlot.Session(record)
+        if (landed) backupDirty()
         emitAuthState(AuthStateChange.UserUpdated(record.user, tx.cause))
         return true
     }
@@ -3023,11 +4197,13 @@ class SendoraCloudAuth internal constructor(
         // Routed by token: a held slot's refresh (restore / claim / discard presented it). CAS per slot.
         val i = heldSlots.indexOfFirst { it?.parsed?.refreshToken == tx.sent }
         if (i >= 0) {
-            writeHeld(i, heldSlots[i]!!.parsed!!.copy(refreshToken = tx.refreshToken))
+            settleSlotWrite(pendingHeldWrites, i, writeHeld(i, heldSlots[i]!!.parsed!!.copy(refreshToken = tx.refreshToken, accessToken = tx.accessToken)))
+            if (slot == AuthSlot.Empty) commit(AuthTx.ClearMarker)
             return RotateOutcome.APPLIED
         }
         // Neither: a refresh that landed after signOut / replace — installing it
         // would resurrect a session the user left (P16). DROP.
+        if (slot == AuthSlot.Empty) commit(AuthTx.ClearMarker)
         return RotateOutcome.DROPPED
     }
 
@@ -3043,7 +4219,7 @@ class SendoraCloudAuth internal constructor(
                 val expected = machine.expectedProjectId!!
                 val actual = candidate?.let { actualProjectOf(it) }
                 val userId = candidateUser?.id ?: decodeJwtPayload(tx.accessToken)?.optString("sub", "") ?: ""
-                writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, candidateUser)
+                settleRotationWrite(writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, candidateUser))
                 slot = AuthSlot.Withheld(tx.refreshToken, tx.accessToken, tx.expiresAt,
                     WithheldInfo(expected, actual, userId, candidateUser?.isAnonymous ?: true))
                 cron.disarm()
@@ -3056,10 +4232,10 @@ class SendoraCloudAuth internal constructor(
                 // The claim is unreadable on this token too: rotate, but do not
                 // settle an UNKNOWN record — the next refresh re-judges it.
                 if (s is AuthSlot.Session && candidate != null) {
-                    writeSlot(candidate)
+                    settleRotationWrite(writeSlot(candidate))
                     slot = AuthSlot.Session(candidate)
                 } else {
-                    writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, candidateUser)
+                    settleRotationWrite(writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, candidateUser))
                     slot = AuthSlot.Limbo(tx.refreshToken, tx.accessToken, tx.expiresAt, candidateUser)
                 }
                 return RotateOutcome.APPLIED
@@ -3067,12 +4243,16 @@ class SendoraCloudAuth internal constructor(
             ProjectVerdict.MATCH -> {
                 if (candidate == null) {
                     // UNKNOWN with no user in the response: rotate, stay UNKNOWN.
-                    writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, null)
+                    settleRotationWrite(writeTokensOnly(tx.accessToken, tx.refreshToken, tx.expiresAt, null))
                     slot = AuthSlot.Limbo(tx.refreshToken, tx.accessToken, tx.expiresAt, null)
                     return RotateOutcome.APPLIED
                 }
-                writeSlot(candidate)
+                // rev 3, INV-16: the rotated pair is installed in memory FIRST (the session keeps working either way);
+                // its write is then CONFIRMED before the marker goes. A failed write is a PENDING COMMIT — retried,
+                // never repaired by re-rotating (presenting `sent` again would burn the pair the server just issued).
+                settleRotationWrite(writeSlot(candidate))
                 slot = AuthSlot.Session(candidate)
+                if (!pendingCommit) { dropSlotsDuplicatingCurrent(); backupDirty() }
                 cron.arm { tickProactive() }
                 if (previousUser == null) onIdentityChange(candidate.user.id)
                 // A rotation is not a transition. Recovering an identity the SDK
@@ -3087,31 +4267,186 @@ class SendoraCloudAuth internal constructor(
         }
     }
 
-    private fun commit(tx: AuthTx.RotateHeld): Boolean {
+    /** INV-16: a rotation's write CONFIRMED → drop the marker; not confirmed → pending commit, the marker stays. */
+    private fun settleRotationWrite(landed: Boolean) {
+        if (landed) {
+            pendingCommit = false
+            commit(AuthTx.ClearMarker)
+            // (s58.415, G6) a minted session that only now reached the disk releases its mint key.
+            if (mintKeyClearPending) clearMintKey()
+        } else {
+            pendingCommit = true
+        }
+    }
+
+    private fun commit(tx: AuthTx.Marker): Boolean {
+        val json = JSONObject().apply {
+            put("v", 1)
+            put("sid", tx.sid ?: "")
+            put("startedAt", tx.startedAt)
+        }.toString()
+        return storage.plainCommit(AuthKeys.REFRESH_INFLIGHT, json)
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun commit(tx: AuthTx.ClearMarker) {
+        if (storage.plainGet(AuthKeys.REFRESH_INFLIGHT) != null) storage.plainCommit(AuthKeys.REFRESH_INFLIGHT, null)
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun commit(tx: AuthTx.RetryPendingCommit) {
+        // (step-2 T8) held / quarantine slot rotations that did not confirm: re-write what memory holds.
+        for (i in pendingHeldWrites.toList()) {
+            val g = heldSlots[i]?.parsed
+            if (g == null) pendingHeldWrites.remove(i) else settleSlotWrite(pendingHeldWrites, i, writeHeld(i, g))
+        }
+        for (i in pendingQuarantineWrites.toList()) {
+            val q = quarantineSlots[i]?.parsed
+            if (q == null) pendingQuarantineWrites.remove(i) else settleSlotWrite(pendingQuarantineWrites, i, writeQuarantine(i, q))
+        }
+        if (!pendingCommit) return
+        val landed = when (val s = slot) {
+            is AuthSlot.Session -> writeSlot(s.record)
+            is AuthSlot.Limbo -> writeTokensOnly(s.accessToken ?: run { pendingCommit = false; return }, s.refreshToken, s.expiresAt, s.user)
+            else -> { pendingCommit = false; return }
+        }
+        settleRotationWrite(landed)
+        // (s58.415, G5 / D3) the install is confirmed now: drop a slot duplicating it, back it up.
+        if (landed) { dropSlotsDuplicatingCurrent(); backupDirty() }
+    }
+
+    /** (step-2) Anything held in memory whose write has not confirmed — the current slot or a held / quarantine slot. */
+    private fun anyPendingWrite(): Boolean = pendingCommit || pendingHeldWrites.isNotEmpty() || pendingQuarantineWrites.isNotEmpty()
+
+    /**
+     * Decision D (rev 3) / (s58.415, G1): move the CURRENT guest's token — or an undeterminable owner's — into a FREE
+     * quarantine slot, CONFIRMED on disk, then clear the session (`GuestQuarantined(userId, endReason)` →
+     * `SignedOut(SESSION_EXPIRED, endReason)`). A full quarantine is NEVER overwritten (the oldest may still be
+     * recoverable — ADR-036); no free slot, or a write that does not confirm, clears NOTHING (`false`: the caller keeps the
+     * session and backs off, T6). An unknown occupant is named `unknown:<16 hex of sha256(refreshToken)>`.
+     */
+    private suspend fun commit(tx: AuthTx.Quarantine): Boolean {
+        val s = slot
+        val (refresh, access) = when (s) {
+            is AuthSlot.Session -> s.record.refreshToken to s.record.accessToken
+            is AuthSlot.Limbo -> s.refreshToken to s.accessToken
+            else -> return false
+        }
+        if (refresh != tx.sent) return false
+        if (currentOwnerIdentified()) return false
+        val record = (s as? AuthSlot.Session)?.record
+        val user = record?.user ?: (s as? AuthSlot.Limbo)?.user
+        val claims = decodeJwtPayload(access)
+        // (step-2 T10) In UNKNOWN the identity comes from the disk record's user, else the access token's own claims;
+        // (s58.415) neither → an `unknown:` occupant (the token is kept all the same).
+        val userId = user?.id ?: claims?.optString("sub", "")?.takeIf { it.isNotEmpty() } ?: unknownOccupant(refresh)
+        val clear = AuthTx.Clear(
+            reason = AuthSignedOutReason.SESSION_EXPIRED, expectRefresh = tx.sent, revokeToken = null, endReason = tx.endReason,
+            effects = AuthWipeEffects(rotateDeviceId = false, clearQueue = false, clearUserId = true),
+            stampHeldNoAutoRestore = false,
+        )
+        val i = freeQuarantineIndex() ?: return false
+        val q = QuarantinedGuest(userId, record?.sid ?: claims?.optString("sid", "")?.takeIf { it.isNotEmpty() }, refresh, clock(),
+            record?.projectClaim ?: user?.project ?: claims?.let { c -> if (c.has(PROJECT_CLAIM) && !c.isNull(PROJECT_CLAIM)) c.opt(PROJECT_CLAIM) as? String else null },
+            accessToken = access, origin = machine.origin)
+        if (!writeQuarantine(i, q)) {
+            // Not confirmed: memory goes back to what the disk still holds — a phantom slot would list the CURRENT guest
+            // as quarantined and let the next attempt pick another slot for it (parity F12). Best effort on the prefs
+            // mirror too, so a later whole-file commit does not carry the unconfirmed value.
+            storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[i] to null))
+            quarantineSlots[i] = null
+            return false
+        }
+        emitAuthState(AuthStateChange.GuestQuarantined(userId, tx.endReason ?: "unknown"))
+        return commit(clear)
+    }
+
+    /** (s58.415, G1) See [AuthTx.QuarantineHeld]. Runs with `mutex` held (restore / claim / auto-restore). */
+    private fun commit(tx: AuthTx.QuarantineHeld) {
+        val g = tx.guest
+        val current = heldSlots[tx.index]?.parsed
+        if (current == null || current.userId != g.userId || current.heldAt != g.heldAt || current.refreshToken != g.refreshToken) return
+        val i = freeQuarantineIndex()
+        if (i != null) {
+            val q = QuarantinedGuest(g.userId, g.sid, g.refreshToken, clock(), g.project, g.accessToken, g.origin)
+            if (writeQuarantine(i, q)) {
+                // (s58.415, C5) `guest_released{quarantined, endReason}` then `guest_quarantined{userId, endReason}`.
+                commit(AuthTx.Release(tx.index, g.userId, GuestReleasedReason.QUARANTINED, tx.endReason, heldAt = g.heldAt))
+                emitAuthState(AuthStateChange.GuestQuarantined(g.userId, tx.endReason ?: "unknown"))
+                return
+            }
+            storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[i] to null))
+            quarantineSlots[i] = null
+        }
+        // No free quarantine slot (or it did not confirm): KEEP the held slot, never presented again by auto-restore.
+        if (g.autoRestore) settleSlotWrite(pendingHeldWrites, tx.index, writeHeld(tx.index, g.copy(autoRestore = false)))
+    }
+
+    private fun commit(tx: AuthTx.QuarantineTokens): SlotWrite {
+        val q = quarantineSlots[tx.index]?.parsed ?: return SlotWrite.CAS
+        if (q.refreshToken != tx.sent) return SlotWrite.CAS
+        return settleSlotWrite(pendingQuarantineWrites, tx.index, writeQuarantine(tx.index, q.copy(refreshToken = tx.newRefresh, accessToken = tx.newAccess ?: q.accessToken)))
+    }
+
+    /** (step-2 T8) A slot rotation that did not confirm stays in memory as a pending write (re-written, never re-rotated). */
+    private fun settleSlotWrite(pending: MutableSet<Int>, index: Int, landed: Boolean): SlotWrite {
+        if (landed) pending.remove(index) else pending.add(index)
+        if (landed) backupDirty()
+        return if (landed) SlotWrite.OK else SlotWrite.PENDING
+    }
+
+    private fun commit(tx: AuthTx.QuarantineRelease) {
+        val q = quarantineSlots[tx.index]?.parsed ?: return
+        // N4: the slot holds someone else now — (step-2 T14) the occupant is its userId AND its quarantinedAt.
+        if (q.userId != tx.userId || (tx.quarantinedAt != null && q.quarantinedAt != tx.quarantinedAt)) return
+        storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[tx.index] to null))
+        quarantineSlots[tx.index] = null
+        pendingQuarantineWrites.remove(tx.index)
+        if (!tx.silent) emitAuthState(AuthStateChange.GuestReleased(tx.userId, tx.reason, tx.endReason))
+        backupDirty()
+    }
+
+    /**
+     * A FREE quarantine slot, or `null`. ⚠ (s58.415) A full quarantine is NEVER overwritten: ADR-036 (amended) can recover
+     * a quarantined token for as long as nobody presented its successor, so the oldest slot is a live handle. Reserved
+     * (unreadable / unparseable) slots are never free either.
+     */
+    private fun freeQuarantineIndex(): Int? = quarantineSlots.indices.firstOrNull { quarantineSlots[it] == null }
+
+    private fun commit(tx: AuthTx.RotateHeld): SlotWrite {
         // CAS PER SLOT: re-read at write time; if the slot no longer holds `sent`, DROP.
-        val g = heldSlots[tx.index]?.parsed ?: return false
-        if (g.refreshToken != tx.sent) return false
-        writeHeld(tx.index, g.copy(refreshToken = tx.newRefresh, project = if (tx.recordProject) tx.project else g.project))
-        return true
+        val g = heldSlots[tx.index]?.parsed ?: return SlotWrite.CAS
+        if (g.refreshToken != tx.sent) return SlotWrite.CAS
+        return settleSlotWrite(pendingHeldWrites, tx.index, writeHeld(tx.index, g.copy(refreshToken = tx.newRefresh, project = if (tx.recordProject) tx.project else g.project, accessToken = tx.newAccess ?: g.accessToken)))
     }
 
     private fun commit(tx: AuthTx.Release) {
         val g = heldSlots[tx.index] ?: return
-        storage.securePut(AuthKeys.HELD_SLOT_KEYS[tx.index], null)
+        // rev 3, N4: release BY OCCUPANT — a delayed discard / release must not empty a slot another guest now holds
+        // (and never an unreadable / unparseable one, which has no named occupant).
+        // (step-2 T14) …named by its userId AND its heldAt (a re-hold of the same guest is a different occupant).
+        if (g.parsed?.userId != tx.userId || (tx.heldAt != null && g.parsed.heldAt != tx.heldAt)) return
+        storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[tx.index] to null))
         heldSlots[tx.index] = null
-        val userId = g.parsed?.userId ?: return
-        heldReportPending = heldReportPending - userId
-        if (!tx.silent) emitAuthState(AuthStateChange.GuestReleased(userId, tx.reason, tx.endReason))
+        pendingHeldWrites.remove(tx.index)
+        heldReportPending = heldReportPending - tx.userId
+        if (!tx.silent) emitAuthState(AuthStateChange.GuestReleased(tx.userId, tx.reason, tx.endReason))
+        backupDirty()
     }
 
     private fun commit(tx: AuthTx.HeldReported) {
         if (tx.userId !in heldReportPending) return
         heldReportPending = heldReportPending - tx.userId
-        (slot as? AuthSlot.Session)?.let { storage.securePut(AuthKeys.SESSION, AuthCodecs.sessionToJson(it.record, heldReportPending)) }
+        (slot as? AuthSlot.Session)?.let { storage.secureCommit(listOf(AuthKeys.SESSION to AuthCodecs.sessionToJson(it.record, heldReportPending, machine.origin))) }
     }
 
-    private fun commit(tx: AuthTx.MintKey) {
-        storage.plainPut(AuthKeys.MINT_KEY, tx.key)
+    /** (s58.415, G6) CONFIRMED (`commit()`): `false` = the key is not known to be on disk — the mint must not go ahead. */
+    private fun commit(tx: AuthTx.MintKey): Boolean = storage.plainCommit(AuthKeys.MINT_KEY, tx.key)
+
+    /** (s58.415, G6) The minted session is durable (or gone): its mint key is released. */
+    private fun clearMintKey() {
+        mintKeyClearPending = false
+        if (storage.plainGet(AuthKeys.MINT_KEY) != null) storage.plainCommit(AuthKeys.MINT_KEY, null)
     }
 
     private fun commit(tx: AuthTx.KnownDevice) {
@@ -3126,59 +4461,84 @@ class SendoraCloudAuth internal constructor(
         storage.securePut(AuthKeys.KNOWN_DEVICE_TOKENS, if (next.isEmpty()) null else KnownDeviceTokens.encode(next))
     }
 
-    @Suppress("UNUSED_PARAMETER")
     private fun commit(tx: AuthTx.ClearStaleBlob) {
-        storage.securePut(AuthKeys.USER, null)
-        storage.securePut(AuthKeys.ACCESS, null)
-        storage.securePutLong(AuthKeys.EXPIRES, 0L)
-        storage.securePut(AuthKeys.SESSION, null)
+        storage.secureCommit(listOf(AuthKeys.USER to null, AuthKeys.ACCESS to null, AuthKeys.EXPIRES to 0L, AuthKeys.SESSION to null)
+            .filter { it.first !in permanentlyUnreadable && !(tx.keepSession && it.first == AuthKeys.SESSION) })
     }
 
     @Suppress("UNUSED_PARAMETER")
     private fun commit(tx: AuthTx.DropLeftoverRecord) {
-        storage.securePut(AuthKeys.SESSION, null)
+        storage.secureCommit(listOf(AuthKeys.SESSION to null))
     }
 
     // ── the writes themselves (called ONLY from the commit arms above) ────────
 
     /**
      * Dual-write: the four frozen keys (a downgrade reads a valid session) + `auth_session` + schema v2.
-     * ⚠ ORDER IS LOAD-BEARING: the frozen keys FIRST, the record LAST — hydrate trusts a
-     * record only when the frozen refresh key matches it, so a crash mid-write must never
-     * leave a record whose frozen counterpart is missing.
+     * rev 3, INV-16: ONE editor, `commit()` — the record lands whole or the call returns `false` (the
+     * caller keeps it in memory as a pending commit). The frozen keys are still listed FIRST and the
+     * record LAST: hydrate trusts a record only when the frozen refresh key matches it.
      */
-    private fun writeSlot(record: AuthRecord) {
-        storage.securePut(AuthKeys.ACCESS, record.accessToken)
-        storage.securePut(AuthKeys.REFRESH, record.refreshToken)
-        storage.securePutLong(AuthKeys.EXPIRES, record.expiresAt)
-        storage.securePut(AuthKeys.USER, AuthCodecs.userToJson(record.user).toString())
-        storage.securePut(AuthKeys.SESSION, AuthCodecs.sessionToJson(record, heldReportPending))
+    private fun writeSlot(record: AuthRecord): Boolean {
+        val landed = storage.secureCommit(listOf(
+            AuthKeys.ACCESS to record.accessToken,
+            AuthKeys.REFRESH to record.refreshToken,
+            AuthKeys.EXPIRES to record.expiresAt,
+            AuthKeys.USER to AuthCodecs.userToJson(record.user).toString(),
+            AuthKeys.SESSION to AuthCodecs.sessionToJson(record, heldReportPending, machine.origin),
+        ))
         if (storage.plainGet(AuthKeys.SCHEMA_VERSION) != AuthKeys.SCHEMA_VERSION_V2) storage.plainPut(AuthKeys.SCHEMA_VERSION, AuthKeys.SCHEMA_VERSION_V2)
+        // (step-2 T2) A new value replaced every permanently unreadable slot key — they read again.
+        if (landed) permanentlyUnreadable.removeAll(AuthKeys.SLOT_KEYS.toSet())
+        return landed
     }
 
-    /** A server-performed rotation and nothing else (the withhold / unsettled paths): the token keys in both representations. */
-    private fun writeTokensOnly(accessToken: String, refreshToken: String, expiresAt: Long, user: SendoraCloudAuthUser?) {
-        storage.securePut(AuthKeys.ACCESS, accessToken)
-        storage.securePut(AuthKeys.REFRESH, refreshToken)
-        storage.securePutLong(AuthKeys.EXPIRES, expiresAt)
+    /** A server-performed rotation and nothing else (the withhold / unsettled paths): the token keys in both representations, one commit. */
+    private fun writeTokensOnly(accessToken: String, refreshToken: String, expiresAt: Long, user: SendoraCloudAuthUser?): Boolean {
+        val entries = mutableListOf<Pair<String, Any?>>(
+            AuthKeys.ACCESS to accessToken,
+            AuthKeys.REFRESH to refreshToken,
+            AuthKeys.EXPIRES to expiresAt,
+        )
         if (storage.secureGet(AuthKeys.SESSION) != null && user != null) {
-            storage.securePut(AuthKeys.SESSION, AuthCodecs.sessionToJson(AuthRecord(user, accessToken, refreshToken, expiresAt), heldReportPending))
+            entries += AuthKeys.SESSION to AuthCodecs.sessionToJson(AuthRecord(user, accessToken, refreshToken, expiresAt), heldReportPending, machine.origin)
         }
+        val landed = storage.secureCommit(entries)
+        if (landed) permanentlyUnreadable.removeAll(entries.map { it.first }.toSet())
+        return landed
     }
 
-    /** Exactly the slot's keys — never a held slot, never `user_id`, never the queue. */
+    /** Exactly the slot's keys (+ the rev-3 refresh marker) — never a held / quarantine slot, never `user_id`, never the queue. */
     private fun clearSlotKeys() {
-        storage.securePut(AuthKeys.ACCESS, null)
-        storage.securePut(AuthKeys.REFRESH, null)
-        storage.securePutLong(AuthKeys.EXPIRES, 0L)
-        storage.securePut(AuthKeys.USER, null)
-        storage.securePut(AuthKeys.SESSION, null)
+        // (step-2 T2) A key given up as permanently unreadable is never removed by the SDK — only a new value replaces it.
+        storage.secureCommit(listOf<Pair<String, Any?>>(
+            AuthKeys.ACCESS to null,
+            AuthKeys.REFRESH to null,
+            AuthKeys.EXPIRES to 0L,
+            AuthKeys.USER to null,
+            AuthKeys.SESSION to null,
+        ).filter { it.first !in permanentlyUnreadable })
+        commit(AuthTx.ClearMarker)
+        // (s58.415, G6) a cleared session's pending mint key goes too — re-presenting it would hand the same guest back.
+        if (mintKeyClearPending) clearMintKey()
+        pendingCommit = false
+        graceRetry = null
     }
 
-    private fun writeHeld(index: Int, guest: HeldGuest) {
+    /** One held slot, one commit. Memory follows (the caller decides what a `false` means). */
+    private fun writeHeld(index: Int, guest: HeldGuest): Boolean {
         val json = guest.toJson()
-        storage.securePut(AuthKeys.HELD_SLOT_KEYS[index], json)
+        val landed = storage.secureCommit(listOf(AuthKeys.HELD_SLOT_KEYS[index] to json))
         heldSlots[index] = HeldSlot(json, guest)
+        return landed
+    }
+
+    /** One quarantine slot, one commit (rev 3). `false` = not known to have landed. */
+    private fun writeQuarantine(index: Int, guest: QuarantinedGuest): Boolean {
+        val json = guest.toJson()
+        val landed = storage.secureCommit(listOf(AuthKeys.QUARANTINE_SLOT_KEYS[index] to json))
+        quarantineSlots[index] = QuarantineSlot(json, guest)
+        return landed
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -3190,6 +4550,12 @@ class SendoraCloudAuth internal constructor(
         const val SWITCH_PAYLOAD_MAX_AGE_MS = 5L * 60_000L
         /** A [refreshAccessToken] `staleToken` that matches no real token: "do not serve the cache". */
         const val STALE_NONE = "\u0000stale"
+        /** (review M7) Ceiling of the current session's refresh back-off. */
+        const val REFRESH_BACKOFF_CAP_MS = 30_000L
+        /** (step-2 T6) A guest kept on `reuse` because no quarantine handle could be made retries no sooner than this. */
+        const val QUARANTINE_HOLD_BACKOFF_MS = 30_000L
+        /** (s58.415, D3) Block Store's per-entry limit (`BlockstoreClient.MAX_SIZE`). */
+        const val BACKUP_ENTRY_MAX_BYTES = 4096
     }
 }
 

@@ -42,6 +42,11 @@ import java.net.URLEncoder
  *  - the contact widget takes `metadata`, `includeDeviceContext`, `attachSession`, `accent`; the token and the
  *    metadata ride the URL FRAGMENT (no server logs it).
  * Support calls now use the CONFIGURED API base URL through the SDK's client (they always went to production).
+ *
+ * Unreleased (s58.406): [listMyTickets] with `statuses` / `activeOnly` / `limit` (first page; client-side
+ * `INVALID_ARGUMENT`) + [listMyTicketsPage] (cursor paging),
+ * [createTicket] 409 `ACTIVE_TICKET_EXISTS` → [SendoraSupportException.activeTicketId], and a [presentTicketHistory]
+ * overload with `ticketId` / `readOnlyFinished` / `statuses` / `activeOnly` / `limit` (pure builder `ticketHistoryUrl`).
  */
 class SendoraCloudSupport internal constructor(
     private val widgetEmbedHost: String = "https://go.sendoracloud.com",
@@ -123,6 +128,85 @@ class SendoraCloudSupport internal constructor(
 
         private fun pathSegment(v: String): String = enc(v).replace("+", "%20")
         internal fun myTicketsPath(widgetId: String): String = "/widgets/${pathSegment(widgetId)}/my-tickets"
+
+        // ── Ticket filters (Unreleased, s58.406) ──────────────────────
+
+        /** The ticket states the server knows, in its own order. */
+        internal val KNOWN_TICKET_STATUSES = listOf("open", "pending", "resolved", "closed")
+        internal const val MAX_TICKETS_LIMIT = 50
+        private val UUID_RE = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+        internal fun isUuid(s: String?): Boolean = s != null && UUID_RE.matches(s)
+
+        private fun invalid(message: String) = SendoraSupportException("INVALID_ARGUMENT", 0, message)
+
+        /**
+         * The `/my-tickets` query for the given options, or "" with none. Refuses (nothing is sent) a [limit] outside
+         * 1..50, an empty or unknown status, [statuses] together with [activeOnly] (the server answers that 422), and
+         * an empty [cursor]. Order: `statuses`, `activeOnly`, `limit`, `cursor` (percent-encoded — it is opaque).
+         */
+        internal fun myTicketsQuery(statuses: List<String>?, activeOnly: Boolean, limit: Int?, cursor: String? = null): String {
+            val q = mutableListOf<String>()
+            if (statuses != null) {
+                if (activeOnly) throw invalid("support.listMyTickets(): pass statuses OR activeOnly, not both.")
+                if (statuses.isEmpty()) {
+                    throw invalid("support.listMyTickets(): statuses must name at least one of open, pending, resolved, closed.")
+                }
+                for (st in statuses) {
+                    if (st !in KNOWN_TICKET_STATUSES) {
+                        throw invalid("support.listMyTickets(): unknown status \"$st\" (open, pending, resolved, closed).")
+                    }
+                }
+                q += "statuses=" + statuses.distinct().joinToString(",")
+            }
+            if (activeOnly) q += "activeOnly=true"
+            if (limit != null) {
+                if (limit !in 1..MAX_TICKETS_LIMIT) {
+                    throw invalid("support.listMyTickets(): limit must be 1–$MAX_TICKETS_LIMIT (got $limit).")
+                }
+                q += "limit=$limit"
+            }
+            if (cursor != null) {
+                if (cursor.isEmpty()) {
+                    throw invalid("support.listMyTicketsPage(): cursor must be a non-empty nextCursor from the previous page.")
+                }
+                q += "cursor=" + enc(cursor).replace("+", "%20")
+            }
+            return if (q.isEmpty()) "" else "?" + q.joinToString("&")
+        }
+
+        /**
+         * The hosted ticket-history page's URL. The access token rides the FRAGMENT (no server sees or logs it). The
+         * options are lenient — the screen must always open: [ticketId] only when it is a UUID, [statuses] keep only
+         * the known values (omitted when none is left, and when [activeOnly] is on), [limit] only within 1..50, the
+         * flags only when true.
+         */
+        internal fun ticketHistoryUrl(
+            host: String,
+            widgetId: String,
+            theme: String,
+            accent: String?,
+            accessToken: String?,
+            ticketId: String?,
+            readOnlyFinished: Boolean,
+            statuses: List<String>?,
+            activeOnly: Boolean,
+            limit: Int?,
+        ): String {
+            val q = mutableListOf("widgetId=${enc(widgetId)}", "theme=${enc(theme)}")
+            if (isHexColor(accent)) q += "accent=${enc(accent!!)}"
+            if (isUuid(ticketId)) q += "ticketId=${ticketId!!}"
+            if (readOnlyFinished) q += "readOnlyFinished=1"
+            if (activeOnly) {
+                q += "activeOnly=1"
+            } else if (statuses != null) {
+                val kept = statuses.filter { it in KNOWN_TICKET_STATUSES }.distinct()
+                if (kept.isNotEmpty()) q += "statuses=" + kept.joinToString(",")
+            }
+            if (limit != null && limit in 1..MAX_TICKETS_LIMIT) q += "limit=$limit"
+            val base = "$host/embed/tickets?" + q.joinToString("&")
+            return if (accessToken.isNullOrBlank()) base else base + "#access=" + enc(accessToken)
+        }
     }
 
     // ── API (4.27.0) ───────────────────────────────────────────────────
@@ -146,10 +230,18 @@ class SendoraCloudSupport internal constructor(
         if (json["success"] == true && d != null) return d
         val error = json["error"] as? Map<String, Any?>
         val status = (error?.get("status") as? Number)?.toInt() ?: 0
+        val code = error?.get("code") as? String ?: "HTTP_$status"
+        // 409 ACTIVE_TICKET_EXISTS names the player's open ticket in `error.details.ticketId`.
+        val activeTicketId = if (code == "ACTIVE_TICKET_EXISTS") {
+            ((error?.get("details") as? Map<String, Any?>)?.get("ticketId") as? String)?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
         throw SendoraSupportException(
-            error?.get("code") as? String ?: "HTTP_$status",
+            code,
             status,
             error?.get("message") as? String ?: "support.$verb() failed ($status)",
+            activeTicketId,
         )
     }
 
@@ -163,6 +255,8 @@ class SendoraCloudSupport internal constructor(
      * Open a ticket from your own Contact-us screen. Signed in (guest or account), the player's token is sent, so the
      * ticket carries their VERIFIED user id; without a session it is still created and a [userId] you pass is shown
      * to agents as "reported by the app, not verified". [metadata]: see [sanitizeMetadata] / [deviceContext].
+     * When the server refuses a new ticket because the player already has an active one, this throws code
+     * `ACTIVE_TICKET_EXISTS` (409) with [SendoraSupportException.activeTicketId] set — open that ticket instead.
      */
     suspend fun createTicket(
         subject: String,
@@ -186,18 +280,56 @@ class SendoraCloudSupport internal constructor(
     }
 
     /**
-     * The signed-in player's tickets (newest activity first, up to 50). [widgetId] = a contact widget of THIS app's
-     * project. Throws [SendoraSupportException] (`NOT_SIGNED_IN`, `PROJECT_MISMATCH`, …).
+     * The signed-in player's tickets (newest activity first, up to 50 — the server's first page; page through all of
+     * them with [listMyTicketsPage]). [widgetId] = a contact widget of THIS app's project. Throws
+     * [SendoraSupportException] (`NOT_SIGNED_IN`, `PROJECT_MISMATCH`, …).
      */
-    suspend fun listMyTickets(widgetId: String): List<SendoraMyTicketSummary> {
+    suspend fun listMyTickets(widgetId: String): List<SendoraMyTicketSummary> =
+        listMyTickets(widgetId, statuses = null, activeOnly = false, limit = null)
+
+    /**
+     * Unreleased (s58.406) — the FIRST page of [listMyTickets], filtered (newest activity first). For the rest, use
+     * [listMyTicketsPage] and its `nextCursor`. Each option goes on the query only when given.
+     *  - [statuses]: any of `open`, `pending`, `resolved`, `closed` (non-empty);
+     *  - [activeOnly]: only `open` / `pending` tickets — not together with [statuses];
+     *  - [limit]: page size, 1..50 (server default 50) — never more rows than that.
+     * A bad option throws [SendoraSupportException] code `INVALID_ARGUMENT` and sends nothing.
+     */
+    suspend fun listMyTickets(
+        widgetId: String,
+        statuses: List<String>? = null,
+        activeOnly: Boolean = false,
+        limit: Int? = null,
+    ): List<SendoraMyTicketSummary> =
+        listMyTicketsPage(widgetId, cursor = null, limit = limit, statuses = statuses, activeOnly = activeOnly).tickets
+
+    /**
+     * Unreleased (s58.406) — one page of the player's tickets (newest activity first). Pass a null [cursor] for the
+     * first page, then each page's [SendoraMyTicketPage.nextCursor] until it is null. Keep [limit] / [statuses] /
+     * [activeOnly] the same across a walk. [cursor] must be a non-empty `nextCursor` — an empty one, like any other
+     * bad option (see [listMyTickets]), throws `INVALID_ARGUMENT` and sends nothing. From an older server that does
+     * not page, `nextCursor` is null and the one page is the whole list.
+     */
+    suspend fun listMyTicketsPage(
+        widgetId: String,
+        cursor: String? = null,
+        limit: Int? = null,
+        statuses: List<String>? = null,
+        activeOnly: Boolean = false,
+    ): SendoraMyTicketPage {
+        val query = myTicketsQuery(statuses, activeOnly, limit, cursor)
         val headers = bearer("listMyTickets")
-        val rows = data(transport().get(myTicketsPath(widgetId), headers), "listMyTickets") as? List<*>
+        val json = transport().get(myTicketsPath(widgetId) + query, headers)
+        val rows = data(json, "listMyTickets") as? List<*>
             ?: throw SendoraSupportException("BAD_RESPONSE", 0, "support.listMyTickets(): unexpected response")
-        return rows.filterIsInstance<Map<*, *>>().map {
+        val tickets = rows.filterIsInstance<Map<*, *>>().map {
             @Suppress("UNCHECKED_CAST") val o = it as Map<String, Any?>
             SendoraMyTicketSummary(o.str("id"), o.str("subject"), o.str("status"), o.str("priority"),
                 o.str("createdAt"), o.str("updatedAt"), o["resolvedAt"] as? String, o["unread"] == true)
         }
+        // `pagination` sits beside `data` in the envelope; absent (an older server) → one page, no cursor.
+        val next = ((json?.get("pagination") as? Map<*, *>)?.get("nextCursor") as? String)?.takeIf { it.isNotEmpty() }
+        return SendoraMyTicketPage(tickets, next)
     }
 
     /** One ticket with its public replies (internal notes are never returned). Marks it read. */
@@ -264,6 +396,36 @@ class SendoraCloudSupport internal constructor(
         accent: String? = null,
         onResult: ((SendoraContactResult) -> Unit)? = null,
     ) {
+        presentTicketHistory(activity, widgetId, theme, accent, readOnlyFinished = false, ticketId = null,
+            statuses = null, activeOnly = false, limit = null, onResult = onResult)
+    }
+
+    /**
+     * Unreleased (s58.406) — [presentTicketHistory] with the page's options. Each goes on the page's URL only when
+     * set, and the screen always opens:
+     *  - [ticketId]: open this ticket directly (ignored unless it is a UUID);
+     *  - [readOnlyFinished]: resolved / closed tickets are shown read-only (no reply box);
+     *  - [statuses]: list only these (`open`, `pending`, `resolved`, `closed`; unknown values dropped);
+     *  - [activeOnly]: list only open / pending tickets (wins over [statuses]);
+     *  - [limit]: page size of the hosted list, 1..50 (ignored outside that range); the page shows "Load more" for
+     *    the rest.
+     *
+     * ⚠ [readOnlyFinished] is deliberately the FIRST new parameter: a nullable one in that position would make the
+     * 4.27.0 positional call `presentTicketHistory(activity, id, theme, accent, null)` ambiguous between the two
+     * overloads (`null` fits both `onResult` and a `String?`). A `Boolean` cannot take `null`.
+     */
+    fun presentTicketHistory(
+        activity: Activity,
+        widgetId: String,
+        theme: String = "auto",
+        accent: String? = null,
+        readOnlyFinished: Boolean = false,
+        ticketId: String? = null,
+        statuses: List<String>? = null,
+        activeOnly: Boolean = false,
+        limit: Int? = null,
+        onResult: ((SendoraContactResult) -> Unit)? = null,
+    ) {
         if (widgetId.isBlank()) {
             onResult?.invoke(SendoraContactResult("", null, false))
             return
@@ -281,12 +443,8 @@ class SendoraCloudSupport internal constructor(
                     return@withContext
                 }
 
-                val uri = Uri.parse("$widgetEmbedHost/embed/tickets").buildUpon()
-                    .appendQueryParameter("widgetId", widgetId)
-                    .appendQueryParameter("theme", theme)
-                    .apply { if (isHexColor(accent)) appendQueryParameter("accent", accent) }
-                    .build()
-                    .toString() + "#access=" + URLEncoder.encode(token, "UTF-8")
+                val uri = ticketHistoryUrl(widgetEmbedHost, widgetId, theme, accent, token, ticketId,
+                    readOnlyFinished, statuses, activeOnly, limit)
 
                 SendoraContactWidgetActivity.pendingCallback = onResult
                 val intent = Intent(activity, SendoraContactWidgetActivity::class.java).apply {
@@ -377,7 +535,19 @@ class SendoraCloudSupport internal constructor(
 }
 
 /** 4.27.0 — a refused support call: the server's `code` (`PROJECT_MISMATCH`, …) or `NOT_SIGNED_IN` / `NETWORK` / … */
-class SendoraSupportException(val code: String, val status: Int, message: String) : Exception(message)
+class SendoraSupportException(val code: String, val status: Int, message: String) : Exception(message) {
+    /**
+     * Unreleased (s58.406) — with `code == "ACTIVE_TICKET_EXISTS"` (409 from [SendoraCloudSupport.createTicket]): the
+     * id of the player's ticket that is still open, so the app can open it instead. null for every other error.
+     */
+    var activeTicketId: String? = null
+        private set
+
+    /** Unreleased (s58.406). The 3-argument constructor is unchanged (binary-compatible). */
+    constructor(code: String, status: Int, message: String, activeTicketId: String?) : this(code, status, message) {
+        this.activeTicketId = activeTicketId
+    }
+}
 
 /** 4.27.0 — one of the player's tickets ([SendoraCloudSupport.listMyTickets]). */
 data class SendoraMyTicketSummary(
@@ -393,6 +563,16 @@ data class SendoraMyTicketSummary(
     val resolvedAt: String?,
     /** Activity the player has not opened yet ([SendoraCloudSupport.getMyTicket] clears it). */
     val unread: Boolean,
+)
+
+/**
+ * Unreleased (s58.406) — one page of [SendoraCloudSupport.listMyTicketsPage]. [nextCursor] is null on the last page
+ * (and from an older server that does not page — its one answer is the whole list); otherwise pass it back as
+ * `cursor` for the next.
+ */
+data class SendoraMyTicketPage(
+    val tickets: List<SendoraMyTicketSummary>,
+    val nextCursor: String?,
 )
 
 /** 4.27.0 — a public reply. `authorType`: `customer` (the player) or `agent` (your team). */

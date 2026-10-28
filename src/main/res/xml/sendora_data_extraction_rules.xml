@@ -15,8 +15,9 @@
   (`tools:replace` is needed only if another library's manifest sets the same attribute.)
 
   Why exclude: `sendora_sdk_secure.xml` is sealed by an Android Keystore key that is never backed up,
-  so a restored copy cannot be opened on the new device. Since 4.29.0 the SDK detects that, deletes the
-  file and starts the device as a fresh guest (it used to refuse every sign-in on that device). The
+  so a restored copy cannot be opened on the new device. Since s58.415 the SDK moves such a copy aside (never
+  deleted) and starts a new store; the live store is `sendora_sdk_secure_v2` since s58.415. Guests reach a new
+  device through Google Block Store. The
   plain `sendora_sdk.xml` holds the event queue and first-launch marker; restored, it re-sends the old
   device's queued events and suppresses the new install's attribution report.
 -->
@@ -24,9 +25,13 @@
     <cloud-backup>
         <exclude domain="sharedpref" path="sendora_sdk.xml" />
         <exclude domain="sharedpref" path="sendora_sdk_secure.xml" />
+        <exclude domain="sharedpref" path="sendora_sdk_secure_v2.xml" />
+        <exclude domain="sharedpref" path="sendora_sdk_auth_marker.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="sendora_sdk.xml" />
         <exclude domain="sharedpref" path="sendora_sdk_secure.xml" />
+        <exclude domain="sharedpref" path="sendora_sdk_secure_v2.xml" />
+        <exclude domain="sharedpref" path="sendora_sdk_auth_marker.xml" />
     </device-transfer>
 </data-extraction-rules>

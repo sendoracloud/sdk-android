@@ -2,14 +2,24 @@ package com.sendoracloud.sdk.internal
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** The encrypted tier's file (frozen name, ADR-023). */
+/**
+ * The 4.x encrypted tier's file (frozen name, ADR-023), sealed by the androidx DEFAULT master-key alias. ⚠ Since s58.415
+ * (L1) the live store is [SECURE_PREFS_V2_NAME] under Sendora's own alias; this file is migrated once and then only read
+ * (a downgrade still opens it) — never written, never deleted. See [SecureStoreOpener].
+ */
 internal const val SECURE_PREFS_NAME = "sendora_sdk_secure"
+
+/**
+ * (ADR-033 rev 3 step-2 T16) The INV-16 refresh marker's OWN plain file. SharedPreferences rewrites a whole file on
+ * every `commit()`, and `sendora_sdk` also holds the event queue (up to 1000 events): with the marker there, every
+ * refresh re-serialised and fsynced the queue twice — worst exactly when offline (queue full, every attempt rewrites
+ * the marker). Additive file; holds nothing but `auth_refresh_inflight` (no token).
+ */
+internal const val MARKER_PREFS_NAME = "sendora_sdk_auth_marker"
 
 /**
  * 4.29.0 — is this a failure of the STORE'S CONTENT (a keyset the current master
@@ -17,8 +27,8 @@ internal const val SECURE_PREFS_NAME = "sendora_sdk_secure"
  * Android Auto Backup restores `sendora_sdk_secure.xml` onto a new device (or a
  * reinstall) whose Keystore holds a different master key: the keyset's MAC fails
  * (`AEADBadTagException`, caused by keystore2 `VERIFICATION_FAILED`). A corrupt
- * keyset blob fails protobuf parsing. Only these are wiped — a transient Keystore
- * error must never delete a readable session.
+ * keyset blob fails protobuf parsing. ⚠ Since s58.415 (L1) such a store is COPIED ASIDE and retried on later
+ * launches — never deleted ([SecureStoreOpener]); a transient Keystore error is "unavailable", never a move.
  */
 internal fun isUnreadableSecureStore(t: Throwable): Boolean {
     var c: Throwable? = t
@@ -29,40 +39,6 @@ internal fun isUnreadableSecureStore(t: Throwable): Boolean {
         c = c.cause
     }
     return false
-}
-
-/**
- * 4.29.0 — open the encrypted store; when its CONTENT is unreadable
- * ([isUnreadableSecureStore]) delete it and recreate it ONCE. Before this, an
- * Auto Backup restore left the store permanently unopenable: every launch
- * refused sign-in (`SecureStorageUnavailable`) and minted a new ephemeral
- * device id. Now the device starts as a fresh guest with a persisted, stable
- * device id (the old session was undecryptable anyway — nothing readable is
- * lost). Any other failure, or a second failure, stays fail-closed (null).
- */
-internal fun <T : Any> openSecureStoreWithRecovery(
-    open: () -> T,
-    wipe: () -> Boolean,
-    log: (String, Throwable?) -> Unit = { m, t -> SendoraCloudLogger.error(m, t) },
-): T? {
-    val first = try {
-        return open()
-    } catch (t: Throwable) {
-        t
-    }
-    if (!isUnreadableSecureStore(first)) {
-        log("EncryptedSharedPreferences init failed — auth tokens will not persist. Refusing plaintext fallback.", first)
-        return null
-    }
-    log("EncryptedSharedPreferences unreadable (restored from a backup or a reset Keystore) — deleting and recreating it once; this device starts signed out", first)
-    val wiped = try { wipe() } catch (t: Throwable) { log("Could not delete the unreadable secure store", t); false }
-    if (!wiped) log("The unreadable secure store may not have been fully deleted — trying to recreate it anyway", null)
-    return try {
-        open()
-    } catch (t: Throwable) {
-        log("EncryptedSharedPreferences still unavailable after recreating it — auth tokens will not persist. Refusing plaintext fallback.", t)
-        null
-    }
 }
 
 /**
@@ -78,42 +54,54 @@ internal fun <T : Any> openSecureStoreWithRecovery(
  * silently downgraded to plaintext SharedPreferences. The previous fallback
  * exposed access + refresh tokens in cleartext on disk — full account
  * takeover on rooted devices or via post-uninstall data extraction.
- * 4.29.0: an UNREADABLE store (restored backup) is deleted and recreated once —
- * see [openSecureStoreWithRecovery]. The primary constructor takes the two
- * tiers directly so the JVM suite drives the real class over in-memory prefs.
+ * s58.415 (L1 / H8 / H9): the store is opened by [SecureStoreOpener] — Sendora's own master-key alias, an unreadable
+ * file COPIED ASIDE (never deleted), a failed open = unavailable and retried ([reopenSecure]). The primary constructor
+ * takes the two tiers directly so the JVM suite drives the real class over in-memory prefs.
  */
 internal class Storage internal constructor(
     private val prefs: SharedPreferences,
     /**
      * Null when secure storage is unavailable. Every secure getter/setter
      * checks this and refuses the operation if null — token persistence
-     * fails closed instead of degrading to plaintext.
+     * fails closed instead of degrading to plaintext. (s58.415, H9) Re-opened by [reopenSecure].
      */
-    private val securePrefs: SharedPreferences?,
+    securePrefs: SharedPreferences?,
+    /** (step-2 T16) The file the refresh marker lives in — never the one holding the event queue. */
+    private val markerPrefs: SharedPreferences = prefs,
+    /** (s58.415, L1) The opener that produced [securePrefs] — re-open, recovered aside stores, the explicit delete. */
+    private val opener: SecureStoreOpener? = null,
 ) : AuthStore, EventQueueStore {
 
-    constructor(context: Context) : this(
-        context.getSharedPreferences("sendora_sdk", Context.MODE_PRIVATE),
-        openSecureStoreWithRecovery(
-            open = {
-                val master = MasterKey.Builder(context)
-                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                    .build()
-                EncryptedSharedPreferences.create(
-                    context,
-                    SECURE_PREFS_NAME,
-                    master,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-                )
-            },
-            // Evicts the in-memory instance too (ContextImpl's prefs cache). The keysets
-            // live INSIDE this file, so deleting it is the whole reset. ⚠ The AndroidKeyStore
-            // master key is NOT deleted: `_androidx_security_master_key_` is the library's
-            // DEFAULT alias, shared with any EncryptedSharedPreferences the host app owns.
-            wipe = { context.deleteSharedPreferences(SECURE_PREFS_NAME) },
-        ),
-    )
+    @Volatile private var securePrefs: SharedPreferences? = securePrefs
+
+    constructor(context: Context) : this(ContextStorageParts(context))
+
+    private constructor(parts: ContextStorageParts) : this(parts.plain, parts.opener.open(), parts.marker, parts.opener)
+
+    private class ContextStorageParts(context: Context) {
+        val plain: SharedPreferences = context.getSharedPreferences("sendora_sdk", Context.MODE_PRIVATE)
+        val marker: SharedPreferences = context.getSharedPreferences(MARKER_PREFS_NAME, Context.MODE_PRIVATE)
+        val opener = SecureStoreOpener(ContextSecureFiles(context), plain)
+    }
+
+    /** (s58.415, H9) A store that failed to OPEN at launch (not unreadable content) is tried again here. */
+    @Synchronized
+    override fun reopenSecure(): Boolean {
+        if (securePrefs != null) return true
+        val o = opener ?: return false
+        securePrefs = o.open()
+        return securePrefs != null
+    }
+
+    override fun recoveredStores(): List<RecoveredSecureStore> = opener?.recovered() ?: emptyList()
+
+    override fun markRecoveredImported(name: String) { opener?.markImported(name) }
+
+    /** (s58.415, L1) The explicit app call — `SendoraCloud.deleteUnreadableSecureStorage()`. */
+    fun deleteUnreadableSecureStores(): Int = opener?.deleteAside() ?: 0
+
+    /** (step-2 T16) The plain file a key lives in: the refresh marker has its own (it must not rewrite the event queue). */
+    private fun plainFile(key: String): SharedPreferences = if (key == AuthKeys.REFRESH_INFLIGHT) markerPrefs else prefs
 
     /** True when secure storage is available. Auth.signIn etc. should
      *  surface a configuration error to the consumer if false. */
@@ -152,7 +140,12 @@ internal class Storage internal constructor(
         }
 
     var cachedUserId: String?
-        get() = securePrefs?.getString("user_id", null)
+        // rev 3 (INV-17): a value that cannot be decrypted is read as "no cached id" for THIS process only — it is
+        // never deleted, and init no longer crashes on it (audit MED-9).
+        get() = try { securePrefs?.getString("user_id", null) } catch (t: Throwable) {
+            SendoraCloudLogger.error("Could not read the cached user id (kept on disk)", t)
+            null
+        }
         set(value) {
             val sp = securePrefs ?: return
             val e = sp.edit()
@@ -183,7 +176,15 @@ internal class Storage internal constructor(
                 ephemeralDeviceId = ephemeral
                 return ephemeral
             }
-            val existing = sp.getString("device_id", null)
+            val existing = try {
+                sp.getString("device_id", null)
+            } catch (t: Throwable) {
+                // rev 3 (INV-17): unreadable right now ≠ absent. Never overwrite the stored id over a read
+                // failure — serve a process-lifetime id and leave the disk alone.
+                ephemeralDeviceId?.let { return it }
+                SendoraCloudLogger.error("deviceId unreadable right now; returning an ephemeral id (stored id kept)", t)
+                return UUID.randomUUID().toString().also { ephemeralDeviceId = it }
+            }
             if (existing != null) return existing
             val newId = UUID.randomUUID().toString()
             sp.edit().putString("device_id", newId).apply()
@@ -204,7 +205,77 @@ internal class Storage internal constructor(
     // follow are thin wrappers kept for the other modules (`cachedUserId` is
     // the analytics id, not auth material, and stays above).
 
-    override fun secureGet(key: String): String? = securePrefs?.getString(key, null)
+    /**
+     * Unchecked read for callers outside the auth hydrate: a value that cannot be read right now comes back
+     * `null` (logged, NEVER deleted). The auth machine hydrates through [secureRead], which reports the failure.
+     */
+    override fun secureGet(key: String): String? = try {
+        securePrefs?.getString(key, null)
+    } catch (t: Throwable) {
+        SendoraCloudLogger.error("Could not read $key (kept on disk)", t)
+        null
+    }
+
+    /**
+     * INV-17 (ADR-033 rev 3). `SecurityException("Could not decrypt value")` from EncryptedSharedPreferences, a
+     * busy Keystore, a wrong stored type → [StorageReadException]. ⚠ The key is NOT removed and the whole-file
+     * recovery ([openSecureStoreWithRecovery], open-time only) is NOT invoked: a per-value failure may be
+     * transient, and the value may be a guest's only credential.
+     */
+    override fun secureRead(key: String): String? {
+        val sp = securePrefs ?: return null
+        return try {
+            sp.getString(key, null)
+        } catch (t: Throwable) {
+            throw StorageReadException(key, t)
+        }
+    }
+
+    override fun secureReadLong(key: String): Long {
+        val sp = securePrefs ?: return 0L
+        return try {
+            sp.getLong(key, 0L)
+        } catch (t: Throwable) {
+            throw StorageReadException(key, t)
+        }
+    }
+
+    /**
+     * INV-16 (ADR-033 rev 3): ONE editor, `commit()` — the whole record lands or the call says it did not.
+     * `apply()` (what [securePut] uses) queues the disk write and reports nothing: a disk-full or a process death
+     * before QueuedWork drains loses a rotated refresh token the server already spent the old one for.
+     */
+    override fun secureCommit(entries: List<Pair<String, Any?>>): Boolean {
+        val sp = securePrefs
+        if (sp == null) {
+            SendoraCloudLogger.error("Refusing to persist ${entries.map { it.first }} — secure storage unavailable")
+            return false
+        }
+        return try {
+            val e = sp.edit()
+            for ((key, value) in entries) {
+                when (value) {
+                    null -> e.remove(key)
+                    is String -> e.putString(key, value)
+                    is Long -> if (value > 0) e.putLong(key, value) else e.remove(key)
+                    else -> throw IllegalArgumentException("unsupported value for $key")
+                }
+            }
+            e.commit()
+        } catch (t: Throwable) {
+            SendoraCloudLogger.error("Secure write of ${entries.map { it.first }} failed", t)
+            false
+        }
+    }
+
+    override fun plainCommit(key: String, value: String?): Boolean = try {
+        val e = plainFile(key).edit()
+        if (value != null) e.putString(key, value) else e.remove(key)
+        e.commit()
+    } catch (t: Throwable) {
+        SendoraCloudLogger.error("Write of $key failed", t)
+        false
+    }
 
     override fun securePut(key: String, value: String?) {
         val sp = securePrefs
@@ -218,7 +289,12 @@ internal class Storage internal constructor(
         e.apply()
     }
 
-    override fun secureGetLong(key: String): Long = securePrefs?.getLong(key, 0L) ?: 0L
+    override fun secureGetLong(key: String): Long = try {
+        securePrefs?.getLong(key, 0L) ?: 0L
+    } catch (t: Throwable) {
+        SendoraCloudLogger.error("Could not read $key (kept on disk)", t)
+        0L
+    }
 
     override fun securePutLong(key: String, value: Long) {
         val sp = securePrefs ?: return
@@ -227,10 +303,10 @@ internal class Storage internal constructor(
         e.apply()
     }
 
-    override fun plainGet(key: String): String? = prefs.getString(key, null)
+    override fun plainGet(key: String): String? = plainFile(key).getString(key, null)
 
     override fun plainPut(key: String, value: String?) {
-        val e = prefs.edit()
+        val e = plainFile(key).edit()
         if (value != null) e.putString(key, value) else e.remove(key)
         e.apply()
     }
