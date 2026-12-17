@@ -21,7 +21,7 @@ Add the dependency in your module's `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.sendoracloud:sdk-android:4.33.0")
+    implementation("com.github.sendoracloud:sdk-android:4.34.0")
 }
 ```
 
@@ -227,6 +227,24 @@ guests of one that opens into this device's slots. Delete the copies only when y
 sure, with `SendoraCloud.deleteUnreadableSecureStorage()`. A store that fails to open for
 another reason (a busy Keystore) leaves `status()` at `UNKNOWN` and is retried; nothing is
 written or deleted meanwhile.
+
+### Device-bound sessions (unreleased)
+
+When an **account** signs in, the SDK creates a P-256 key in the Android Keystore (StrongBox where present) and
+proves it to the server (RFC 9449 DPoP). The server binds the session to that key, and every token refresh then
+carries a fresh proof.
+
+- A copied refresh token is refused on any other device, and the refusal does not sign the real phone out.
+- A refresh the phone repeats on a bad network is accepted — it is provably the same phone.
+- The key never leaves the phone. On a new phone the account signs in again once: the listener gets
+  `SignedOut(SESSION_EXPIRED, endReason = "revoked")`.
+- Guests are not bound. A sign-in never fails because of the Keystore: without a key the session is simply unbound.
+
+It is on by default and needs no code. To turn it off:
+
+```kotlin
+SendoraCloud.init(context, SendoraCloudConfig(apiKey = key, deviceBoundSessions = false))
+```
 
 ### Initialise once, in the main process
 

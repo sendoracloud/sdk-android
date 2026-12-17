@@ -18,6 +18,7 @@ import com.sendoracloud.sdk.internal.QuarantineSlot
 import com.sendoracloud.sdk.internal.QuarantinedGuest
 import com.sendoracloud.sdk.internal.StorageReadException
 import com.sendoracloud.sdk.internal.RefreshCron
+import com.sendoracloud.sdk.internal.RefreshSchedule
 import com.sendoracloud.sdk.internal.SendoraCloudLogger
 import com.sendoracloud.sdk.internal.decodeJwtPayload
 import com.sendoracloud.sdk.internal.projectVerdict
@@ -580,6 +581,12 @@ class SendoraCloudAuth internal constructor(
      * production, a fake in the JVM suites; `null` = no backup. Best effort: it never blocks or fails an auth verb.
      */
     private val backup: GuestBackupStore? = null,
+    /**
+     * (4.34.0, INV-18) Is the app process in the foreground (`ProcessLifecycleOwner` at least STARTED)? A refresh the
+     * SDK starts on its own — the 60 s tick — starts only then. Production: `SendoraCloud`'s `ForegroundState`; the
+     * default (`true`) is for the JVM suites that do not exercise it.
+     */
+    private val foreground: () -> Boolean = { true },
 ) {
     // ─── the ONE slot (§3.2) ────────────────────────────────────────────────
     private sealed class AuthSlot {
@@ -3265,11 +3272,20 @@ class SendoraCloudAuth internal constructor(
         refreshCooldownUntil = clock() + maxOf(backoff, serverMs)
     }
 
-    /** The proactive tick (60 s + foreground): repair, anticipate, or gap-fill. Paused during an identity attempt. */
-    private suspend fun tickProactive() {
+    /**
+     * The proactive tick (every 60 s, and on every foreground transition): re-present, repair / gap-fill, or anticipate.
+     * Paused during an identity attempt.
+     *
+     * INV-18 (4.34.0) — everything below the gate is a refresh the SDK starts on its OWN (nobody asked for a token), so
+     * it starts only while the app is in the foreground: a tick that fires as the process is being frozen used to rotate
+     * the token and lose the answer. In the background a `getAccessToken()` still refreshes on demand, and the grace
+     * retries of an attempt already made still run (same token, inside the server's replay window).
+     */
+    private suspend fun tickProactive(knownForeground: Boolean = false) {
         if (identityAttemptPending) return
         // rev 3, INV-16: re-write a rotated pair whose write did not confirm — never re-rotate to repair it.
         if (anyPendingWrite()) refreshMutex.withLock { commit(AuthTx.RetryPendingCommit) }
+        if (!knownForeground && !foreground()) return
         // (s58.415, L2) A refresh of the CURRENT token whose outcome is unknown and whose grace retry is NOT armed (its
         // caller was cancelled before the retry could be scheduled — or the schedule ran out): refresh it NOW, inside the
         // server's grace if we still can, instead of waiting for the access token's anticipation threshold.
@@ -3292,15 +3308,29 @@ class SendoraCloudAuth internal constructor(
                     refreshAndReconcile(nowMs)
                     return
                 }
-                val remainingMs = expMs - nowMs
-                if (remainingMs <= 0L) return
-                val guessOriginalMs = maxOf(remainingMs, 5L * 60_000L)
-                val jitter = Random.nextLong(-30_000L, 30_000L)
-                val fireWhenRemainingMs = (guessOriginalMs * 0.2).toLong() + jitter
-                if (remainingMs <= fireWhenRemainingMs) refreshAccessToken(staleToken = s.record.accessToken)
+                // The threshold: a fifth of the token's own lifetime left (it was the last 30–90 s).
+                val due = RefreshSchedule.scheduledRefreshDue(
+                    ttlMs = RefreshSchedule.accessTokenTtlMs(decodeJwtPayload(s.record.accessToken)),
+                    remainingMs = expMs - nowMs,
+                    foreground = true,
+                )
+                if (due) refreshAccessToken(staleToken = s.record.accessToken)
             }
             else -> return
         }
+    }
+
+    /**
+     * (4.34.0, INV-18) The app came to the foreground (`ProcessLifecycleOwner.onStart`, called by `SendoraCloud`): one
+     * pass of the tick at once — an attempt that ended without an answer is presented again with the same token, a
+     * token that ran down while the app was away is refreshed before the first API call. The back-off of a failure made
+     * in the background is cleared first so it cannot swallow this pass.
+     */
+    internal suspend fun onAppForeground() {
+        if (!cron.isArmed) return
+        refreshFailureCount = 0
+        refreshCooldownUntil = 0L
+        runCatching { tickProactive(knownForeground = true) }
     }
 
     // ─── s58.415 (D3) — the Google Block Store backup of the guests ─────────
@@ -4572,14 +4602,16 @@ data class UnlinkResult(
 )
 
 /**
- * The production [RefreshCron]: a 60 s coroutine tick plus one tick on app
- * foreground (`ProcessLifecycleOwner.ON_START`, reflection-loaded so the SDK
- * does not hard-require androidx.lifecycle). Armed and disarmed only by the
- * auth commit funnel.
+ * The production [RefreshCron]: a 60 s coroutine tick. Armed and disarmed only by the auth commit funnel.
+ *
+ * (4.34.0) The foreground tick is no longer registered here. It used to add a `ProcessLifecycleOwner` observer by
+ * reflection from `arm()` — but `arm()` runs on whatever thread committed the install, `LifecycleRegistry.addObserver`
+ * throws off the main thread, and the catch-all read that as "androidx.lifecycle missing" (it never is:
+ * `lifecycle-process` is an `implementation` dependency). `SendoraCloud`'s own lifecycle observer now calls
+ * [SendoraCloudAuth.onAppForeground].
  */
 internal class CoroutineRefreshCron(private val scope: CoroutineScope) : RefreshCron {
     private var job: Job? = null
-    private var lifecycleObserver: Any? = null
 
     override val isArmed: Boolean get() = job?.isActive == true
 
@@ -4591,51 +4623,11 @@ internal class CoroutineRefreshCron(private val scope: CoroutineScope) : Refresh
                 delay(60_000L)
             }
         }
-        registerLifecycleObserver(tick)
     }
 
     override fun disarm() {
         job?.cancel()
         job = null
-        unregisterLifecycleObserver()
-    }
-
-    private fun registerLifecycleObserver(tick: suspend () -> Unit) {
-        try {
-            val ownerClass = Class.forName("androidx.lifecycle.ProcessLifecycleOwner")
-            val owner = ownerClass.getMethod("get").invoke(null)
-            val lifecycle = owner.javaClass.getMethod("getLifecycle").invoke(owner)
-            val observerClass = Class.forName("androidx.lifecycle.DefaultLifecycleObserver")
-            val handler = java.lang.reflect.Proxy.newProxyInstance(
-                observerClass.classLoader,
-                arrayOf(observerClass),
-            ) { _, method, _ ->
-                if (method.name == "onStart") {
-                    scope.launch { runCatching { tick() } }
-                }
-                null
-            }
-            lifecycle.javaClass.getMethod("addObserver", Class.forName("androidx.lifecycle.LifecycleObserver"))
-                .invoke(lifecycle, handler)
-            lifecycleObserver = handler
-        } catch (_: Throwable) {
-            // androidx.lifecycle missing — fall back to the 60s tick only.
-        }
-    }
-
-    private fun unregisterLifecycleObserver() {
-        try {
-            val obs = lifecycleObserver ?: return
-            val ownerClass = Class.forName("androidx.lifecycle.ProcessLifecycleOwner")
-            val owner = ownerClass.getMethod("get").invoke(null)
-            val lifecycle = owner.javaClass.getMethod("getLifecycle").invoke(owner)
-            lifecycle.javaClass.getMethod("removeObserver", Class.forName("androidx.lifecycle.LifecycleObserver"))
-                .invoke(lifecycle, obs)
-        } catch (_: Throwable) {
-            // No-op — observer was never registered.
-        } finally {
-            lifecycleObserver = null
-        }
     }
 }
 

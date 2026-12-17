@@ -78,7 +78,12 @@ class LiveLifecycleTest {
         fun last(method: String, path: String): Seen? = seen.lastOrNull { it.method == method && it.path == path }
     }
 
-    private val spy by lazy { Spy(ApiClient(LiveEnv.api, LiveEnv.key)) }
+    // ADR-039 (4.34.0): the lifecycle runs the way the SHIPPED SDK runs — device proofs ON (software keys: the JVM has no
+    // Android Keystore). One key store for the whole run, like one phone.
+    private val spy by lazy {
+        Spy(ApiClient(LiveEnv.api, LiveEnv.key, deviceBinding = com.sendoracloud.sdk.internal.DeviceBinding(
+            com.sendoracloud.sdk.internal.DeviceProofs(RecordingStore(), com.sendoracloud.sdk.internal.SoftwareDeviceKeys()))))
+    }
     private val events = java.util.Collections.synchronizedList(mutableListOf<AuthStateChange>())
 
     private fun newSdk(disk: RecordingStore, expectedProjectId: String? = null, sink: MutableList<AuthStateChange> = events) = SendoraCloudAuth(

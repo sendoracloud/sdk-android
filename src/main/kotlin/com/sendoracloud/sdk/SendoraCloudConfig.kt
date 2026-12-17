@@ -95,6 +95,14 @@ data class SendoraCloudConfig(
      * `false` = nothing is ever written to Block Store (and none is read). Disclose it in your privacy policy.
      */
     val guestCloudBackup: Boolean = true,
+    /**
+     * ADR-039 (4.34.0) — bind an ACCOUNT's session to a key in this phone's Android Keystore (StrongBox where present).
+     * The key signs a short proof on every token refresh, so a copy of the session's tokens is useless on any other
+     * device, and a refresh repeated on a bad network is provably this device (never a false sign-out). Guests are not
+     * bound. Costs the player one thing: on a NEW phone an account signs in again — the key does not travel.
+     * Default `true`. `false` sends no proofs; sessions behave as in 4.33.0.
+     */
+    val deviceBoundSessions: Boolean = true,
 )
 
 /** HMAC identity-token options for `identify()`. */

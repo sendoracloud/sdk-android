@@ -43,6 +43,83 @@ without ever failing a build. It caught exactly this on the 4.18.0 bump.
 
 
 
+## 4.34.0 (published 2026-12-17) — ADR-039 device-bound sessions, the Android half (s58.428)
+
+Law: `docs/decisions/039-device-bound-sessions.md`, plan `docs/plans/device-bound-sessions.md` (§5, §11 nonce, §12 the
+iOS shape this ports). Lockstep port of iOS 5.11.0 (`packages/sdk-ios/CLAUDE.md`, same heading). Folded into 4.34.0
+with the INV-18 batch below. ⚠ Version NOT bumped yet (BOTH files + `SDK_RELEASES` in the release commit).
+
+**Shape — the auth machine is NOT touched** (same as iOS): three new files in `internal/` and one hook in `ApiClient`.
+- **`DeviceKey.kt`** — `DeviceKeyProvider` (`create` / `publicCoordinates` / `sign` / `delete`). `AndroidKeystoreKeys`:
+  EC P-256 in `AndroidKeyStore`, `PURPOSE_SIGN`, SHA-256, `setUserAuthenticationRequired(false)` (a refresh runs with
+  the screen off), StrongBox first on API 28+ then plain Keystore; NO software fallback in production (no key = unbound).
+  The stored `handle` is the Keystore ALIAS. `SoftwareDeviceKeys` (`pkcs8.x509`, tests + live run only). `derToRaw`:
+  both the Keystore and the JVM sign DER; a JWS carries r‖s (64 bytes).
+- **`DeviceProofs.kt`** — the iOS record, verbatim: ONE secure-tier entry `AuthKeys.DEVICE_BINDING` = `auth_pop`
+  (`{v:1, keys:[{jkt, kind, key, at, pending, rt}], nonce}`, max 4). ⚠ In `DEVICE_SECRET_KEYS`, NOT in `SECURE_KEYS` /
+  `SLOT_KEYS` (the fixture equality; the machine never clears it — the binding drops a key when its session ends).
+  Every dropped / pruned entry also `delete`s its Keystore key (an alias outlives the record that names it otherwise).
+  Unreadable (`StorageReadException`) or `!isSecureAvailable` → `Presence.Unknown`, never `Lost`.
+- **`DeviceBinding.kt`** — `around(method, path, url, body, headers, send)`: the iOS transport rules, as a function
+  `ApiClient.exchange` calls (the HTTP itself is `exchangeOnce`, which now sends `DPoP` and returns `DPoP-Nonce`).
+  Sign-in paths incl. `/login/play-games`; link paths only for a Bearer that says `is_anonymous`. Refresh / revoke /
+  merge → the session's key (by `cnf.jkt` from `accessTokenHint`, else by `rt`). One retry for `POP_INVALID`
+  nonce | clock, token routes only. ⚠ A lost key on refresh → `DEAD_SESSION` (`401 INVALID_REFRESH_TOKEN`,
+  `endReason: revoked`, `deviceKeyLost: true`) so the existing dead-session row runs. A synthesized reply is
+  re-serialised into the `Exchange`; a real one is returned as received (breaker already recorded).
+- `SendoraCloudConfig.deviceBoundSessions` (default `true`, appended last like `guestCloudBackup`);
+  `SendoraCloud.init` passes `DeviceBinding(DeviceProofs(store, AndroidKeystoreKeys()))`.
+- **Guards.** `DeviceBoundSessionTest` (24): the iOS cases one for one, over the REAL machine (`Rig(client = …)`) and
+  the REAL binding, every proof verified as the server verifies it (independent thumbprint, ECDSA over the JWK).
+  Harness: `Rig(client)`, `jwt(jkt = …)`. 289 JVM tests (8 live skipped), 0 failed.
+- **Live (staging, `auth.pop` = enforce):** `LiveLifecycleTest` + `LiveStagingTest` now run with proofs ON (software
+  keys) — all lifecycle steps pass incl. `/merge` of a bound account. `LiveDeviceBoundTest` DB1–DB6 (iOS parity):
+  bound at sign-up + nonce · refresh with proof · a copy with no proof → 403, phone unaffected · stale nonce repaired ·
+  restored phone (tokens, no key) → signed out, original still works · revoke with proof, then 401.
+- **Mutations** (`scratchpad/and-pop-mut.py`, restore in `finally`) — 32/32 red: the iOS P1–P30 set ported, plus P31
+  pruned keys left in the Keystore · P32 a dropped key left in the Keystore.
+- ⚠ NOT test-covered: `AndroidKeystoreKeys` itself (no Keystore on the JVM — emulator / device only); StrongBox;
+  a real backup → restore. Operator device check before the mirror tag.
+
+## 4.34.0 (published 2026-12-17) — INV-18: scheduled refresh only in the foreground, real threshold (s58.421)
+
+Lockstep port of the RN reference (`05fb1439`); plan + validation `docs/plans/sdk-lifecycle-refresh.md` (§2b). ⚠ Version
+NOT bumped yet (BOTH files + `SDK_RELEASES` in the release commit).
+
+- **`internal/RefreshSchedule.kt`** — `RefreshSchedule` (verbatim port of the shared `refresh-schedule.ts`):
+  `scheduledRefreshDue(ttlMs, remainingMs, foreground)`, threshold `max(ttl/5, min(120 s, ttl/2))` in `Long` division;
+  unknown lifetime → 120 s; `accessTokenTtlMs(claims)` = `exp − iat` (both must be JSON numbers). Replaces
+  `max(remaining, 5 min) × 0.2 ± 30 s` (only ever true in the last 30–90 s). Same file: `ForegroundState` (starts
+  `false`; `set()` returns true on a background → foreground transition).
+- **`tickProactive(knownForeground = false)`**: pending-attempt guard → `RetryPendingCommit` → **foreground gate** (the
+  `foreground: () -> Boolean` constructor seam, default `true` for the suites; production = `SendoraCloud`'s
+  `ForegroundState`) → the s58.415 L2 re-present (an unarmed grace retry for the current token — now foreground-only) →
+  limbo gap-fill / repair → the threshold. **`onAppForeground()`** (internal): cron armed → clear the refresh back-off →
+  `tickProactive(knownForeground = true)` (the event is the proof, not the flag).
+- **Wiring (`SendoraCloud.init`):** the ONE `ProcessLifecycleOwner` observer sets `foregroundState` in `onStart` /
+  `onStop`, and `onStart` runs `recoverStorage()` then `onAppForeground()`. ⚠⚠ It is now registered on the MAIN thread
+  (`Handler(Looper.getMainLooper()).post` when `init()` runs elsewhere): `LifecycleRegistry.addObserver` throws off the
+  main thread and the old `runCatching` swallowed it. An observer added to a STARTED process is replayed `onStart`, which
+  is how the initial state is learned. ⚠ Needs a Context — NOT JVM-tested (the two calls it makes are).
+- **`CoroutineRefreshCron` lost its reflection.** It added its own observer by reflection from `arm()` "so the SDK does
+  not hard-require androidx.lifecycle" — but `lifecycle-process` IS an `implementation` dependency, and `arm()` runs on
+  the thread that committed the install: off the main thread `addObserver` threw and the catch-all read it as "library
+  missing", so the foreground tick silently did not exist for a session installed after `init()`.
+- ⚠ **NOT gated:** `getAccessToken()` / `forceRefresh` / Bearer verbs, the settle of UNKNOWN, the hydrate marker
+  refresh, the scheduled grace retries (same token inside the server's replay window). A process with no Activity is
+  never foreground → no scheduled refresh there; on-demand still works.
+- **Guards:** `LifecycleRefreshTest` (12): fixture replay (constants + 23 rows), lifetime, T1 background ticks send
+  nothing, T2 grace retry in background, T3 foreground transition (threshold, event-not-flag, signed out), T4/T5
+  thresholds, T7 unresolved → same token at foreground only, T7b back-off cleared, T9 on-demand in background,
+  `ForegroundState`. Harness: `Rig.foreground`, `jwt(iat = …)`. 265 JVM tests (8 live skipped).
+- **Mutations** (`scratchpad/android-lifecycle-mut.py`, backups `and-lc-bak__*`, restored in `finally`, md5 checked; a
+  non-compiling mutant is INVALID) — 15/15 red: A1 no gate 2 · A2 last-minute threshold 6 · A3 floor uncapped 2 · A4
+  lifetime from remaining 5 · A5 foreground does not run the pass 4 · A6 foreground always refreshes 1 · A7 refresh
+  refused in background 4 · A8 grace retries gated 1 · A9 unresolved never 1 · A10 unresolved in background 1 · A11
+  divisor drift 3 · A12 back-off kept 1 · A13 flag instead of the event 2 · A14 `ForegroundState` starts true 1 · A15
+  lifetime without `iat` 2 (first form did not compile — re-expressed).
+  Equivalent, not counted: the `cron.isArmed` guard in `onAppForeground()` (the tick returns on an empty slot anyway).
+
 ## Unreleased — token durability, ADR-033 rev 3 §3.8 (s58.415) — version 4.33.0, NOT yet published
 
 Lockstep with the RN reference (`d4009948`, RN CLAUDE.md same heading). Audit: `docs/audit/AUDIT-s58.415-sdk-auth-tokens.md`

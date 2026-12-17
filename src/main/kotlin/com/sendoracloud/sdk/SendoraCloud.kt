@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -38,6 +40,8 @@ object SendoraCloud {
     private var apiClient: ApiClient? = null
     private var storage: Storage? = null
     private var eventQueue: EventQueue? = null
+    /** (4.34.0, INV-18) `ProcessLifecycleOwner` at least STARTED — the auth cron starts a refresh on its own only then. */
+    private val foregroundState = ForegroundState()
     private var deviceContext: DeviceContext? = null
     private var appContext: Context? = null
     private var currentUserId: String? = null
@@ -195,7 +199,11 @@ object SendoraCloud {
         // launch); attribution rides deterministic signals only (deviceId; the Play
         // Install Referrer). Kept in lockstep with iOS. See the 4.x CLAUDE note.
 
-        val client = ApiClient(finalConfig.apiBaseUrl, finalConfig.apiKey, finalConfig.pinnedSPKIHashes)
+        // ADR-039: account sessions are bound to an Android Keystore key (see `DeviceProofs`).
+        val client = ApiClient(
+            finalConfig.apiBaseUrl, finalConfig.apiKey, finalConfig.pinnedSPKIHashes,
+            deviceBinding = if (finalConfig.deviceBoundSessions) DeviceBinding(DeviceProofs(store, AndroidKeystoreKeys())) else null,
+        )
         apiClient = client
 
         val queue = EventQueue(
@@ -228,6 +236,7 @@ object SendoraCloud {
         auth = SendoraCloudAuth(
             client = client,
             storage = store,
+            foreground = { foregroundState.foreground },
             onIdentityChange = { userId ->
                 currentUserId = userId
                 store.cachedUserId = userId
@@ -329,9 +338,10 @@ object SendoraCloud {
             }
         }
 
-        runCatching {
-            ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+        val lifecycleObserver = object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
+                    // INV-18: from here on the SDK starts no refresh on its own.
+                    foregroundState.set(false)
                     // Flush engagement for the current screen + pause BEFORE
                     // session-end so it carries the just-ended foreground span.
                     if (finalConfig.autoTrackEngagement) engFlush()
@@ -352,16 +362,28 @@ object SendoraCloud {
                         ))
                     }
                     if (finalConfig.autoTrackEngagement) engResume()
+                    // INV-18: the process is in the foreground — scheduled refreshes may start again, and one pass
+                    // runs now (after the store re-read below: a session that just became readable is covered too).
+                    foregroundState.set(true)
                     // rev 3, INV-17: the app is in front, so the device is unlocked — re-read an unreadable store.
-                    scope.launch { auth?.recoverStorage() }
+                    scope.launch {
+                        auth?.recoverStorage()
+                        auth?.onAppForeground()
+                    }
                     // Returning to foreground is when the network is most likely
                     // back — drain any events banked while backgrounded/offline
                     // (4.24.0, parity with RN 1.39.0 + iOS). Timer/threshold flushes
                     // still run; this just delivers sooner on resume.
                     scope.launch { eventQueue?.flush() }
                 }
-            })
         }
+        // ⚠ `LifecycleRegistry.addObserver` THROWS off the main thread, and this used to be swallowed: an app that called
+        // `init()` from a background thread got no lifecycle events at all — and, since 4.34.0, would never be "in the
+        // foreground" (INV-18), so no scheduled refresh. Register on the main thread wherever init() runs. An observer
+        // added to an already-STARTED process is replayed `onStart` at once, which is how the initial state is learned.
+        val registerLifecycle = { runCatching { ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver) } }
+        if (Looper.myLooper() == Looper.getMainLooper()) registerLifecycle()
+        else Handler(Looper.getMainLooper()).post { registerLifecycle() }
 
         if (finalConfig.autoTrackLifecycle) {
             // app.opened fires once per `init()` (per-launch). Mirrors

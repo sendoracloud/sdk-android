@@ -183,15 +183,18 @@ internal const val PROJECT_A = "6f1a2b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b"
 internal const val PROJECT_B = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
 
 /** A LITERAL JWT (unsigned, like the fixture's): header.payload.signature with the given claims. */
-internal fun jwt(sub: String, sid: String?, project: Any? = PROJECT_A, projectPresent: Boolean = true, anonymous: Boolean = true, exp: Long = 1_760_000_900L): String {
+internal fun jwt(sub: String, sid: String?, project: Any? = PROJECT_A, projectPresent: Boolean = true, anonymous: Boolean = true, exp: Long = 1_760_000_900L, iat: Long? = 1_760_000_000L, jkt: String? = null): String {
     val payload = JSONObject()
     payload.put("iss", "https://api.sendoracloud.com/api/v1/auth-service/a1b2c3d4-e5f6-4789-8abc-def012345678")
     payload.put("sub", sub)
     if (projectPresent) payload.put("project", project ?: JSONObject.NULL)
     payload.put("is_anonymous", anonymous)
     sid?.let { payload.put("sid", it) }
-    payload.put("iat", 1_760_000_000L)
+    // `iat = null` omits the claim (INV-18 reads the lifetime from `exp − iat`; without it the 2-minute floor applies).
+    iat?.let { payload.put("iat", it) }
     payload.put("exp", exp)
+    // ADR-039: `cnf.jkt` = the device key the server bound this session to (absent = not bound).
+    jkt?.let { payload.put("cnf", JSONObject().put("jkt", it)) }
     val enc = Base64.getUrlEncoder().withoutPadding()
     val header = enc.encodeToString("""{"alg":"RS256","typ":"JWT","kid":"default"}""".toByteArray())
     return header + "." + enc.encodeToString(payload.toString().toByteArray()) + ".fixture-signature"
@@ -281,9 +284,13 @@ internal class Rig(
     origin: String? = null,
     /** (s58.415, D3) the Block Store seam; `null` = no backup (every earlier suite). */
     val backup: FakeGuestBackup? = null,
+    /** ADR-039: a transport to use INSTEAD of [transport] (the device-binding suite's server). */
+    client: AuthTransport? = null,
 ) {
     /** (step-2 T2) `UserManager.isUserUnlocked` — `false` models a locked device (a read failure may then pass). */
     @Volatile var unlocked = true
+    /** (4.34.0, INV-18) `ProcessLifecycleOwner` at least STARTED — `false` models a backgrounded process. */
+    @Volatile var foreground = true
     val events = mutableListOf<AuthStateChange>()
     val identityChanges = mutableListOf<String?>()
     val wipes = mutableListOf<AuthWipeEffects>()
@@ -293,7 +300,7 @@ internal class Rig(
     /** Fire-and-forget calls run INLINE so a revoke / hold report is visible to the assertion that follows. */
     val backgroundRan = mutableListOf<Unit>()
     val auth: SendoraCloudAuth = SendoraCloudAuth(
-        client = transport,
+        client = client ?: transport,
         storage = store,
         onIdentityChange = { identityChanges += it },
         onAnonymousWipe = { wipes += it },
@@ -308,6 +315,7 @@ internal class Rig(
         io = io,
         deviceUnlocked = { unlocked },
         backup = backup,
+        foreground = { foreground },
     )
     val eventNames get() = events.map { it.event }
     fun writesSince(mark: Int) = store.writes.drop(mark)

@@ -125,6 +125,11 @@ internal class ApiClient(
     pinnedSPKIHashes: List<String> = emptyList(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val random: (Long) -> Long = Backoff.defaultRandom,
+    /**
+     * ADR-039 (4.34.0): when set, every exchange goes through [DeviceBinding.around], which attaches device-key proofs
+     * to the sign-in and refresh-token routes. `null` = no proofs, sessions are never bound (the pre-4.34 client).
+     */
+    private val deviceBinding: DeviceBinding? = null,
 ) : AuthTransport, RichTransport {
     private val baseUrl: String = baseUrl.trimEnd('/')
     private val consecutiveFailures = AtomicInteger(0)
@@ -216,7 +221,7 @@ internal class ApiClient(
     }
 
     /** One HTTP exchange's raw outcome; `status == 0` means no answer (refused URL / I/O failure). */
-    private class Exchange(val status: Int, val raw: String?, val retryAfterSeconds: Long?, val cfMitigated: Boolean)
+    private class Exchange(val status: Int, val raw: String?, val retryAfterSeconds: Long?, val cfMitigated: Boolean, val nonce: String? = null)
 
     private fun isAllowedUrl(fullUrl: String): Boolean =
         fullUrl.startsWith("https://") ||
@@ -225,14 +230,35 @@ internal class ApiClient(
             fullUrl.startsWith("http://127.0.0.1")
 
     /**
-     * The single wire exchange both response shapes are built from. Records the
-     * breaker outcome; never throws.
+     * The single wire exchange both response shapes are built from — through the device binding when there is one
+     * (ADR-039), which may send it twice (a stale nonce / a wrong clock) or answer a lost key as a dead session.
      */
     private fun exchange(
         method: String,
         path: String,
         body: Map<String, Any?>?,
         extraHeaders: Map<String, String>?,
+    ): Exchange {
+        val binding = deviceBinding ?: return exchangeOnce(method, path, body, extraHeaders, null)
+        var last: Exchange? = null
+        var lastReply: BoundReply? = null
+        val reply = binding.around(method, path.substringBefore('?'), "$baseUrl/api/v1$path", body, extraHeaders) { dpop ->
+            val x = exchangeOnce(method, path, body, extraHeaders, dpop)
+            last = x
+            // A challenge page is the edge's, not the API's: the binding sees no body and decides nothing from it.
+            BoundReply(x.status, if (x.cfMitigated) null else x.raw?.let { parseJsonBody(it) }, x.nonce).also { lastReply = it }
+        }
+        if (reply === lastReply) return last!!
+        return Exchange(reply.status, reply.body?.let { JSONObject(it).toString() }, null, false)
+    }
+
+    /** ONE HTTP exchange. Records the breaker outcome; never throws. [dpop] = the `DPoP` header value, if any. */
+    private fun exchangeOnce(
+        method: String,
+        path: String,
+        body: Map<String, Any?>?,
+        extraHeaders: Map<String, String>?,
+        dpop: String?,
     ): Exchange {
         val fullUrl = "$baseUrl/api/v1$path"
         if (!isAllowedUrl(fullUrl)) {
@@ -254,6 +280,7 @@ internal class ApiClient(
             conn.setRequestProperty("X-Sendora-SDK-Name", SDK_NAME)
             conn.setRequestProperty("X-Sendora-SDK-Version", SDK_VERSION)
             extraHeaders?.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            dpop?.let { conn.setRequestProperty("DPoP", it) }
             conn.connectTimeout = 5_000
             conn.readTimeout = 5_000
             if (body != null) {
@@ -269,7 +296,7 @@ internal class ApiClient(
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val raw = stream?.let { s -> BufferedReader(InputStreamReader(s)).use { it.readText() } }
             recordAnswer(code, retryAfter, cf)
-            Exchange(code, raw, retryAfter, cf)
+            Exchange(code, raw, retryAfter, cf, conn.getHeaderField("DPoP-Nonce"))
         } catch (e: Exception) {
             // No response-body details from this layer — keeps backend
             // error codes (which may leak account state on auth paths)

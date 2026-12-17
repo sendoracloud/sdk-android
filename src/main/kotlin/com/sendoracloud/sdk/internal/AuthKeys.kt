@@ -92,7 +92,15 @@ internal object AuthKeys {
     const val KNOWN_DEVICE_TOKENS = "auth_known_devices"
 
     /** Secure-tier keys that are NOT session state (survive sign-out and reset; deleteAccount prunes its own entry). */
-    val DEVICE_SECRET_KEYS: List<String> = listOf(KNOWN_DEVICE_TOKENS)
+    /**
+     * ADR-039 (4.34.0) — the device keys bound sessions are proven with, and the server's proof nonce (`DeviceProofs`).
+     * Secure tier, ONE entry. Like [KNOWN_DEVICE_TOKENS] it is NOT a session slot key (not in [SECURE_KEYS] /
+     * [SLOT_KEYS]): the machine never clears it — the binding drops a key when its session ends. The keys themselves
+     * live in the Android Keystore, which is never part of a backup; this entry names them.
+     */
+    const val DEVICE_BINDING = "auth_pop"
+
+    val DEVICE_SECRET_KEYS: List<String> = listOf(KNOWN_DEVICE_TOKENS, DEVICE_BINDING)
 
     // ── s58.415 (zero guest-loss, D3) — Google Block Store ──────────────────
     /**

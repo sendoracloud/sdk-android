@@ -279,7 +279,7 @@ class LiveStagingTest {
     @Test
     fun s5_s7_known_device_token_and_push_bearer_live() = live("T5", "T7") {
         val store = RecordingStore()
-        val transport = Recording(ApiClient(STAGING, key))
+        val transport = Recording(ApiClient(STAGING, key, deviceBinding = com.sendoracloud.sdk.internal.DeviceBinding(com.sendoracloud.sdk.internal.DeviceProofs(RecordingStore(), com.sendoracloud.sdk.internal.SoftwareDeviceKeys()))))
         val auth = SendoraCloudAuth(
             client = transport, storage = store, onIdentityChange = {}, onAnonymousWipe = {},
             cron = RecordingCron(), background = { b -> runBlocking { runCatching { b() } } },
@@ -345,7 +345,7 @@ class LiveStagingTest {
     @Test
     fun s6_link_revoke_token_round_trip() = live("T6") {
         val plain = RecordingStore()
-        val transport = Recording(ApiClient(STAGING, key))
+        val transport = Recording(ApiClient(STAGING, key, deviceBinding = com.sendoracloud.sdk.internal.DeviceBinding(com.sendoracloud.sdk.internal.DeviceProofs(RecordingStore(), com.sendoracloud.sdk.internal.SoftwareDeviceKeys()))))
         val links = SendoraCloudLinks(transport, null, emptyList(), CoroutineScope(Dispatchers.IO), plain)
         val created = CompletableDeferred<Result<SendoraCloudLinks.LinkCreateResult>>()
         links.create(SendoraCloudLinks.LinkCreateInput(title = "f67 live android $run", fallbackUrl = "https://example.com/f67-live")) { created.complete(it) }
@@ -376,7 +376,7 @@ class LiveStagingTest {
         configured.setBoolean(SendoraCloud, true)
         try {
             SendoraCloud.identify(uid, options = SendoraCloudIdentifyOptions(identityToken = token))
-            val transport = Recording(ApiClient(STAGING, key))
+            val transport = Recording(ApiClient(STAGING, key, deviceBinding = com.sendoracloud.sdk.internal.DeviceBinding(com.sendoracloud.sdk.internal.DeviceProofs(RecordingStore(), com.sendoracloud.sdk.internal.SoftwareDeviceKeys()))))
             val consent = SendoraCloudConsent(false, { transport }, { SendoraCloud.identityProof() })
             val flags = SendoraCloudFlags({ transport }, { uid }, { SendoraCloud.identityProof() })
             val rec = runCatching { consent.record("analytics", true, userId = uid, source = "f67-live") }

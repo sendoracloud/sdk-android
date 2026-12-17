@@ -1,5 +1,34 @@
 # Changelog
 
+## 4.34.0 — 2026-12-17 — tokens refresh while the app is in the foreground, and earlier (s58.421)
+
+- **An account's session is bound to this phone (ADR-039).** When an account signs in, the SDK makes a key in the
+  Android Keystore (StrongBox where the phone has one) and proves it to the server; from then on every token refresh
+  carries a fresh proof from that key.
+  - A copy of the session's tokens is useless on any other device — the server refuses it and does not sign you out.
+  - A refresh repeated on a bad network is provably this phone, so it is accepted instead of ending the session.
+  - **What changes for a player:** on a NEW phone an account signs in again once — the key does not travel. It appears
+    as `SignedOut(SESSION_EXPIRED, endReason = "revoked")`.
+  - Guests are not bound and behave as before (Block Store guest backup is unchanged). Sessions created by an earlier
+    SDK version stay unbound until the next sign-in. If the Keystore cannot make a key, the sign-in still succeeds,
+    unbound.
+  - On by default; `SendoraCloudConfig(deviceBoundSessions = false)` turns it off. Inert until the server enforces it.
+  - One new secure-tier entry, `auth_pop` (it names Keystore keys; Keystore keys are never backed up). No change to any
+    existing key, method or event.
+- **The SDK no longer starts a refresh on its own while the app is in the background.** The 60-second timer does
+  nothing unless the process is in the foreground (`ProcessLifecycleOwner` started; a process with no visible Activity
+  — a push-triggered service — never is). A refresh that began as the process was being frozen could rotate the token
+  on the server and lose the answer. `getAccessToken()` in the background still refreshes an expired token.
+- **Refresh happens earlier.** A scheduled refresh is due once a fifth of the access token's lifetime is left (12 minutes
+  of a 60-minute token; never later than 2 minutes before expiry), checked every minute in the foreground and each time
+  the app comes to the foreground. It used to fire only in the token's last 30–90 seconds.
+- **An unanswered refresh is sent again, with the same token, when the app next comes to the foreground.**
+- **Fixed:** the lifecycle observer is now registered on the main thread wherever `init()` is called from. Called from a
+  background thread, `init()` used to register no observer at all (no `app.foregrounded` / `app.backgrounded`, no
+  foreground flush); and the token refresh's own foreground hook was silently dropped whenever a session was installed
+  off the main thread.
+- No API change, no new event, no storage key.
+
 ## 4.33.0 — guest accounts survive storage and network failures (s58.415)
 
 - **A guest account is never lost to a storage or network failure (s58.415, ADR-033 rev 3 §3.8 + ADR-036).** A guest's
